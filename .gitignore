@@ -1,0 +1,10 @@
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local app bundle (rebuilt via app/build.sh)
+app/Gemini Helper.app/
