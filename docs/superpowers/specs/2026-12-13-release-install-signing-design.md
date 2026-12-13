@@ -12,7 +12,7 @@
 
 - 使用登录钥匙串中的 `Gemini Helper Local Code Signing` 自签名 RSA 证书，十年有效期。
 - 首次构建若身份不存在，自动创建证书和私钥并导入登录钥匙串；仅授予 `codesign`、`security` 使用。
-- 构建通过证书 SHA-256 指纹选择身份，避免同名身份歧义；后续构建复用同一身份。
+- 构建通过证书 SHA-1 指纹选择身份（`codesign` 接受的身份格式），避免同名身份歧义；后续构建复用同一身份。
 - 不导出或提交私钥，不使用 ad-hoc 签名，不宣称 Apple Developer 分发签名。
 - 安装后执行 `codesign --verify --deep --strict` 验证。
 

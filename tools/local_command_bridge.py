@@ -25,14 +25,15 @@ def main():
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=10) as response:
+            req_id = json.loads(line).get("id")
+            with urllib.request.urlopen(request, timeout=None) as response:
                 body = response.read().decode("utf-8").strip()
                 if body:
                     sys.stdout.write(body + "\n")
                     sys.stdout.flush()
         except Exception as exc:
             sys.stdout.write(json.dumps({
-                "jsonrpc": "2.0", "id": None,
+                "jsonrpc": "2.0", "id": req_id,
                 "error": {"code": -32603, "message": f"本地协助服务不可用: {exc}"},
             }, ensure_ascii=False) + "\n")
             sys.stdout.flush()

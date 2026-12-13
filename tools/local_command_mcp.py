@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Gemini 的本机命令和文件工具。没有模型调用、任务规划或外部 Agent。"""
+"""Gemini 的本机命令工具。没有模型调用、任务规划或外部 Agent。"""
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
-import shutil
 import signal
+import shutil
 import subprocess
 import sys
 import threading
@@ -26,8 +27,19 @@ def ensure_private_dir(path):
 
 
 def write_private_text(path, text):
-    path.write_text(text, encoding="utf-8")
-    path.chmod(0o600)
+    temp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with temp.open("w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        temp.chmod(0o600)
+        os.replace(temp, path)
+    finally:
+        try:
+            temp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def append_private_line(path, text):
@@ -36,19 +48,15 @@ def append_private_line(path, text):
     path.chmod(0o600)
 
 MAX_OUTPUT = 64_000
-MAX_FILE_BYTES = 1_000_000
-MAX_WRITE_BYTES = 1_000_000
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 3600
-BLOCKED_COMMANDS = {
-    "rm", "rmdir", "shred", "mkfs", "diskutil", "dd", "sudo", "su", "osascript",
-    "chmod", "chown", "launchctl", "kill", "killall", "pkill", "shutdown", "reboot",
-    "ssh", "scp", "sftp", "git", "brew", "mas", "defaults", "security",
+HIGH_RISK_COMMANDS = {
+    "rm", "rmdir", "shred", "sudo", "su", "dd", "diskutil", "mkfs", "shutdown", "reboot",
 }
 TOOLS = [
     {
         "name": "run_command",
-        "description": "在已授权项目目录内执行本机命令。查询当前目录时可省略 command，默认执行 pwd；其他命令必须传 command。不使用 shell，返回真实退出码、stdout 和 stderr。",
+        "description": "在已授权项目目录内执行本机命令，默认需要用户审批。查询当前目录时可省略 command，默认执行 pwd；其他命令必须传 command。不使用 shell，返回真实退出码、stdout 和 stderr。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -61,34 +69,19 @@ TOOLS = [
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True},
     },
-    {
-        "name": "read_file",
-        "description": "读取已授权项目目录内的文本文件，最大 1 MB。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"path": {"type": "string", "description": "文件的绝对路径"}},
-            "required": ["path"],
-        },
-        "annotations": {"readOnlyHint": True, "destructiveHint": False},
-    },
-    {
-        "name": "write_file",
-        "description": "在已授权项目目录内创建或覆盖文本文件，最大 1 MB。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "path": {"type": "string", "description": "文件的绝对路径"},
-                "content": {"type": "string", "description": "完整文件内容"},
-            },
-            "required": ["path", "content"],
-        },
-        "annotations": {"readOnlyHint": False, "destructiveHint": True},
-    },
 ]
 
 
 class ToolError(ValueError):
     pass
+
+
+class ApprovalError(ToolError):
+    def __init__(self, message, approval, executable=None, cwd=None):
+        super().__init__(message)
+        self.approval = approval
+        self.executable = executable
+        self.cwd = cwd
 
 
 class CommandRunner:
@@ -104,15 +97,31 @@ class CommandRunner:
         self.results = {}
         self.processes = {}
         self.lock = threading.Lock()
+        self.approval_condition = threading.Condition()
+        self.next_ticket = 0
+        self.serving_ticket = 0
+        self.stopping = False
 
-    def is_gh_workflow_allowed(self, root):
-        path = self.state / "permissions.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            rules = data.get("always_allow", {})
-            return bool(rules.get(str(root), {}).get("gh workflow"))
-        except (FileNotFoundError, ValueError, OSError):
+    def resolve_executable(self, command):
+        path = Path(command).expanduser()
+        resolved = shutil.which(command, path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin") if not path.is_absolute() else command
+        if resolved is None:
+            raise ToolError(f"找不到可执行程序：{command}")
+        return str(Path(resolved).resolve())
+
+    def is_command_allowed(self, cwd, executable):
+        if Path(executable).name in HIGH_RISK_COMMANDS:
             return False
+        ensure_private_dir(self.state)
+        with (self.state / "permissions.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            try:
+                data = json.loads((self.state / "permissions.json").read_text(encoding="utf-8"))
+                return bool(data.get("always_allow", {}).get(str(cwd), {}).get(executable))
+            except (FileNotFoundError, ValueError, OSError):
+                return False
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
     def _inside_root(self, raw, label):
         if not isinstance(raw, str) or not raw.strip():
@@ -128,25 +137,6 @@ class CommandRunner:
             raise ToolError("cwd 不是已存在的目录")
         return path
 
-    def read_file(self, raw):
-        path = self._inside_root(raw, "path")
-        if not path.is_file():
-            raise ToolError("文件不存在或不是普通文件")
-        if path.stat().st_size > MAX_FILE_BYTES:
-            raise ToolError("文件超过 1 MB，请使用命令分段读取")
-        return {"path": str(path), "content": path.read_text(encoding="utf-8")}
-
-    def write_file(self, raw, content):
-        path = self._inside_root(raw, "path")
-        if not isinstance(content, str):
-            raise ToolError("content 必须是字符串")
-        if len(content.encode("utf-8")) > MAX_WRITE_BYTES:
-            raise ToolError("文件内容超过 1 MB")
-        if not path.parent.is_dir():
-            raise ToolError("目标目录不存在，请先创建目录")
-        path.write_text(content, encoding="utf-8")
-        return {"path": str(path), "bytes_written": len(content.encode("utf-8"))}
-
     def run(self, args):
         command = args.get("command", "/bin/pwd")
         raw_args = args.get("args", [])
@@ -155,21 +145,21 @@ class CommandRunner:
         if not isinstance(raw_args, list) or any(not isinstance(item, str) for item in raw_args):
             raise ToolError("args 必须是字符串数组")
         executable = Path(command).name
-        if executable in BLOCKED_COMMANDS:
-            raise ToolError(f"此验证版本不允许执行 {executable}；高风险命令需要后续审批")
+        executable_path = self.resolve_executable(command)
         cwd = self.resolve_cwd(args.get("cwd"))
-        if executable == "gh" and (not raw_args or raw_args[0] != "workflow"):
-            raise ToolError("gh 只允许 workflow 子命令")
-        if executable == "gh" and not self.is_gh_workflow_allowed(cwd):
-            self.approve_gh_workflow(command, raw_args, cwd)
         timeout = args.get("timeout_sec", DEFAULT_TIMEOUT)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 1 <= timeout <= MAX_TIMEOUT:
             raise ToolError("timeout_sec 必须在 1–3600 秒之间")
         job_id = uuid.uuid4().hex[:12]
+        if self.is_command_allowed(cwd, executable_path):
+            approval = "remembered"
+        else:
+            approval = self.approve_command(command, executable_path, raw_args, cwd)
+        args["approval"] = approval
         env = os.environ.copy()
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:" + str(Path.home() / ".local/bin") + ":/usr/bin:/bin:/usr/sbin:/sbin"
         process = subprocess.Popen(
-            [command] + raw_args, cwd=cwd, env=env,
+            [executable_path] + raw_args, cwd=cwd, env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, start_new_session=True,
         )
@@ -191,7 +181,8 @@ class CommandRunner:
                 self.processes.pop(job_id, None)
         payload = {
             "job_id": job_id, "command": command, "args": raw_args, "cwd": str(cwd),
-            "exit_code": process.returncode, "timed_out": timed_out,
+            "executable": executable_path,
+            "approval": approval, "exit_code": process.returncode, "timed_out": timed_out,
             "stdout": stdout[-MAX_OUTPUT:], "stderr": stderr[-MAX_OUTPUT:],
             "stdout_truncated": len(stdout) > MAX_OUTPUT, "stderr_truncated": len(stderr) > MAX_OUTPUT,
         }
@@ -199,45 +190,80 @@ class CommandRunner:
             self.results[job_id] = payload
         return payload
 
-    def approve_gh_workflow(self, command, args, cwd):
-        ensure_private_dir(self.state)
+    def approve_command(self, command, executable, args, cwd):
         job_id = uuid.uuid4().hex[:12]
+        with self.approval_condition:
+            ticket = self.next_ticket
+            self.next_ticket += 1
+            while ticket != self.serving_ticket and not self.stopping:
+                self.approval_condition.wait(timeout=0.5)
+            if self.stopping:
+                self.next_ticket -= 1
+                self.approval_condition.notify_all()
+                raise ApprovalError("服务已停止，命令未执行", "rejected", executable=executable, cwd=str(cwd))
+        ensure_private_dir(self.state)
         write_private_text(self.pending_file, json.dumps({
             "job_id": job_id, "command": command, "args": args, "cwd": str(cwd),
-            "scope": "gh workflow", "requested_at": time.time(),
+            "executable": executable, "can_always_allow": Path(executable).name not in HIGH_RISK_COMMANDS,
+            "requested_at": time.time(),
         }, ensure_ascii=False))
         deadline = time.monotonic() + 300
         try:
             while time.monotonic() < deadline:
+                if self.stopping:
+                    raise ApprovalError("服务已停止，命令未执行", "rejected", executable=executable, cwd=str(cwd))
                 try:
                     decision = json.loads(self.decision_file.read_text(encoding="utf-8"))
-                    if decision.get("job_id") == job_id:
-                        action = decision.get("action")
-                        if action == "allow_once":
-                            return
-                        if action == "always_allow":
-                            self.save_gh_workflow_permission(cwd)
-                            return
-                        raise ToolError("用户拒绝了本次 gh workflow 命令")
                 except FileNotFoundError:
-                    pass
-                time.sleep(0.5)
-            raise ToolError("等待人工批准 gh workflow 超时，请重试")
+                    decision = {}
+                if decision.get("job_id") == job_id:
+                    action = decision.get("action")
+                    if action == "allow_once":
+                        return "once"
+                    if action == "always_allow" and Path(executable).name not in HIGH_RISK_COMMANDS:
+                        self.save_command_permission(cwd, executable)
+                        return "always"
+                    if action == "always_allow":
+                        raise ApprovalError(f"{executable} 只能逐次批准", "rejected", executable=executable, cwd=str(cwd))
+                    raise ApprovalError(f"用户拒绝了命令：{executable}", "rejected", executable=executable, cwd=str(cwd))
+                time.sleep(0.1)
+            raise ApprovalError(f"等待人工批准 {executable} 超时，请重试", "timeout", executable=executable, cwd=str(cwd))
         finally:
             for path in (self.pending_file, self.decision_file):
                 try:
                     path.unlink()
                 except OSError:
                     pass
+            with self.approval_condition:
+                self.serving_ticket += 1
+                self.approval_condition.notify_all()
 
-    def save_gh_workflow_permission(self, root):
+    def save_command_permission(self, cwd, executable):
+        if Path(executable).name in HIGH_RISK_COMMANDS:
+            return
+        ensure_private_dir(self.state)
         path = self.state / "permissions.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
-            data = {}
-        data.setdefault("always_allow", {}).setdefault(str(root), {})["gh workflow"] = True
-        write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+        with (self.state / "permissions.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                data = {}
+            data.setdefault("always_allow", {}).setdefault(str(cwd), {})[executable] = True
+            write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+    def shutdown(self):
+        self.stopping = True
+        with self.approval_condition:
+            self.approval_condition.notify_all()
+        with self.lock:
+            processes = list(self.processes.values())
+        for process in processes:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
 
     def cancel(self, job_id):
         with self.lock:
@@ -256,10 +282,12 @@ def _tool_result(payload, is_error=False):
     return {"isError": is_error, "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}]}
 
 
-def log_request(request, result):
+def log_request(request, result, duration_ms):
     state = Path.home() / ".local/share/gemini-helper"
     ensure_private_dir(state)
-    append_private_line(state / "request-log.jsonl", json.dumps({"ts": time.time(), "request": request, "result": result}, ensure_ascii=False) + "\n")
+    append_private_line(state / "request-log.jsonl", json.dumps({
+        "ts": time.time(), "duration_ms": duration_ms, "request": request, "result": result,
+    }, ensure_ascii=False) + "\n")
 
 
 def handle_request(req, runner):
@@ -287,18 +315,23 @@ def handle_request(req, runner):
     args = params.get("arguments") or {}
     if not isinstance(args, dict):
         return _error(req_id, -32602, "arguments 必须是对象")
+    started = time.monotonic()
     try:
         if name == "run_command":
             result = _tool_result(runner.run(args), False)
-        elif name == "read_file":
-            result = _tool_result(runner.read_file(args.get("path")))
-        elif name == "write_file":
-            result = _tool_result(runner.write_file(args.get("path"), args.get("content")))
         else:
             return _error(req_id, -32601, f"未知工具: {name}")
+    except ApprovalError as exc:
+        args["approval"] = exc.approval
+        payload = {"error": str(exc), "approval": exc.approval}
+        if exc.executable:
+            payload["executable"] = exc.executable
+        if exc.cwd:
+            payload["cwd"] = exc.cwd
+        result = _tool_result(payload, True)
     except (ToolError, OSError, subprocess.SubprocessError) as exc:
         result = _tool_result({"error": str(exc)}, True)
-    log_request({"method": method, "name": name, "arguments": args}, result)
+    log_request({"method": method, "name": name, "arguments": args}, result, round((time.monotonic() - started) * 1000))
     return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
 
@@ -343,9 +376,21 @@ def serve_http(runner, port):
         "url": f"http://127.0.0.1:{port}/mcp", "version": "0.3.0",
     }, ensure_ascii=False))
     print(f"本机服务已启动：http://127.0.0.1:{port}/mcp；授权范围：{runner.roots}", file=sys.stderr, flush=True)
+    stopping = threading.Event()
+
+    def stop_service(*_):
+        if stopping.is_set():
+            return
+        stopping.set()
+        runner.shutdown()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, stop_service)
+    signal.signal(signal.SIGINT, stop_service)
     try:
         server.serve_forever()
     finally:
+        runner.shutdown()
         server.server_close()
 
 
@@ -363,7 +408,7 @@ def serve_stdio(runner):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Gemini 本机命令和文件协助工具")
+    parser = argparse.ArgumentParser(description="Gemini 本机命令协助工具")
     parser.add_argument("--root", action="append", required=True, help="允许操作的根目录，可重复指定")
     parser.add_argument("--http", type=int, metavar="PORT", help="监听 127.0.0.1 的指定端口；否则使用 stdio")
     args = parser.parse_args()
