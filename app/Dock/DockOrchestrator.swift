@@ -300,6 +300,15 @@ final class DockOrchestrator: @unchecked Sendable {
         return out
     }
 
+    /// 当前至少有一个空闲槽位的挂载目录，用于派发时优先选择。
+    private func idleSlotMounts() -> Set<String> {
+        var result = Set<String>()
+        for (mount, slots) in loadPool().mounts where slots.contains(where: { $0.state != "busy" }) {
+            result.insert(mount)
+        }
+        return result
+    }
+
     private func reserveConv(mountDir: String, convID: String, taskID: String) {
         let now = Date().timeIntervalSince1970
         mutatePool { store in
@@ -507,7 +516,7 @@ final class DockOrchestrator: @unchecked Sendable {
         guard trimmedBrief.utf8.count <= Self.maxBriefBytes else {
             return (false, "", "brief 超过 1MB 限制")
         }
-        let resolvedMount = driver.resolveMount(targetDir: canonDir)
+        let resolvedMount = driver.resolveMount(targetDir: canonDir, idleSlotMounts: idleSlotMounts())
         guard !resolvedMount.mountDir.isEmpty else {
             return (false, "", "目录 \(canonDir) 未在 Gemini 已连接文件夹中，请先在 Gemini 添加并预建槽位")
         }
@@ -577,7 +586,7 @@ final class DockOrchestrator: @unchecked Sendable {
         }
         let clampedTimeoutMin = max(1.0, min(timeoutMin, Self.maxTimeoutMin))
 
-        let resolvedMount = driver.resolveMount(targetDir: canonDir)
+        let resolvedMount = driver.resolveMount(targetDir: canonDir, idleSlotMounts: idleSlotMounts())
         guard !resolvedMount.mountDir.isEmpty else {
             return makeErrorOutcome(
                 code: 13,

@@ -181,6 +181,27 @@ struct TestRunner {
             )
             expect(best == "/Users/alice/Coding/myproj", "longest prefix root wins")
 
+            let both = ["/Users/alice/Coding/ID7", "/Users/alice/Coding/ID7/app"]
+            let target = "/Users/alice/Coding/ID7/app"
+            expect(
+                GeminiAXDriver.findBestMountRoot(
+                    targetCanonical: target, roots: both, idleSlotMounts: ["/Users/alice/Coding/ID7"]
+                ) == "/Users/alice/Coding/ID7",
+                "mount with idle slots wins over longer prefix"
+            )
+            expect(
+                GeminiAXDriver.findBestMountRoot(
+                    targetCanonical: target, roots: both, idleSlotMounts: []
+                ) == "/Users/alice/Coding/ID7/app",
+                "falls back to longest prefix when no mount has slots"
+            )
+            expect(
+                GeminiAXDriver.findBestMountRoot(
+                    targetCanonical: target, roots: both, idleSlotMounts: ["/Users/alice/Other"]
+                ) == "/Users/alice/Coding/ID7/app",
+                "idle slots on an unrelated mount are ignored"
+            )
+
             let steps = GeminiAXDriver.computeDesktopRestoreSteps(geminiPrevState: "minimized", hasPrevNonGeminiApp: true, hasPrevFocus: true)
             expect(steps == ["minimize_gemini", "reactivate_prev_app", "restore_prev_focus"], "restore steps match")
 

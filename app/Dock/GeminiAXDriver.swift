@@ -262,6 +262,22 @@ final class GeminiAXDriver: @unchecked Sendable {
         return best
     }
 
+    /// 在能覆盖目标目录的已连接文件夹中，优先选择已有空闲槽位的挂载目录；
+    /// 都没有槽位时退回最长匹配。
+    static func findBestMountRoot(
+        targetCanonical: String,
+        roots: [String],
+        idleSlotMounts: Set<String>
+    ) -> String? {
+        let candidates = roots
+            .map { canonicalPath($0) }
+            .filter { isPath(targetCanonical, under: $0) }
+        guard !candidates.isEmpty else { return nil }
+        let withIdleSlots = candidates.filter { idleSlotMounts.contains($0) }
+        let pool = withIdleSlots.isEmpty ? candidates : withIdleSlots
+        return pool.max { $0.count < $1.count }
+    }
+
     // MARK: - Pure UI Matching & Restore Helpers (Unit-Testable)
 
     static func computeDesktopRestoreSteps(geminiPrevState: String, hasPrevNonGeminiApp: Bool, hasPrevFocus: Bool) -> [String] {
@@ -347,11 +363,11 @@ final class GeminiAXDriver: @unchecked Sendable {
         )
     }
 
-    func resolveMount(targetDir: String) -> AXDriverResult {
+    func resolveMount(targetDir: String, idleSlotMounts: Set<String> = []) -> AXDriverResult {
         let absDir = Self.canonicalPath(targetDir)
         let activeUser = Self.resolveActiveUserAlias()
         let connected = Self.readAuthorizedConnectedFolders(activeUserAlias: activeUser)
-        if let best = Self.findBestConnectedRoot(targetCanonical: absDir, roots: connected) {
+        if let best = Self.findBestMountRoot(targetCanonical: absDir, roots: connected, idleSlotMounts: idleSlotMounts) {
             let mode = (best == absDir) ? "exact" : "parent"
             return AXDriverResult(
                 ok: true,
