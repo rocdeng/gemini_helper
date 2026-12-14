@@ -230,6 +230,19 @@ struct TestRunner {
             let pruned = DockOrchestrator.pruneIdleSlots(slots, maxIdle: 3)
             let ids = pruned.map(\.convID)
             expect(ids == ["busy1", "idle4", "idle2", "idle3"], "keeps busy + 3 newest idle, got \(ids)")
+
+            var store = ConvPoolStore()
+            store.mounts["/proj"] = [
+                ConvPoolSlot(convID: "c1", state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: 1, createdAt: 1),
+                ConvPoolSlot(convID: "c2", state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: 2, createdAt: 2),
+            ]
+            let reconciled = DockOrchestrator.pruneMissingSlots(store, existingConvIDs: ["c2"])
+            expect(reconciled.removed == 1, "removes deleted conversation from pool")
+            expect(reconciled.store.mounts["/proj"]?.map(\.convID) == ["c2"], "keeps existing conversation")
+
+            let allGone = DockOrchestrator.pruneMissingSlots(store, existingConvIDs: [])
+            expect(allGone.removed == 2, "removes all slots when none exist")
+            expect(allGone.store.mounts["/proj"] == nil, "drops empty mount entry")
         }
 
         runTest("DockMCPService JSON-RPC tool isolation (dispatch / followup / status ONLY)") {

@@ -66,7 +66,16 @@ final class ClaudeDockController: ObservableObject {
         }
     }
 
-    func refreshEnvironment() {
+    func refreshEnvironment(reconcilePool: Bool = false) {
+        if reconcilePool {
+            let orch = orchestrator
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = orch.reconcilePoolWithSidebar(openSidebar: true)
+                Task { @MainActor in
+                    self.poolSlots = orch.allPoolSlotCounts()
+                }
+            }
+        }
         let check = orchestrator.driver.check()
         isAccessibilityTrusted = check.trusted
         isGeminiInstalled = check.geminiInstalled
@@ -421,7 +430,7 @@ struct ClaudeDockWorkspaceView: View {
                             .font(.headline.monospacedDigit())
                         Spacer()
                         Button {
-                            dock.refreshEnvironment()
+                            dock.refreshEnvironment(reconcilePool: true)
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.caption.weight(.semibold))

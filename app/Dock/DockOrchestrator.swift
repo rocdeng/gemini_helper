@@ -217,6 +217,51 @@ final class DockOrchestrator: @unchecked Sendable {
         return full
     }
 
+    /// 删除侧边栏中已不存在的会话记录，返回清理后的池和移除数量。
+    static func pruneMissingSlots(
+        _ store: ConvPoolStore,
+        existingConvIDs: Set<String>
+    ) -> (store: ConvPoolStore, removed: Int) {
+        var cleaned = store
+        var removed = 0
+        var mounts: [String: [ConvPoolSlot]] = [:]
+        for (mount, slots) in store.mounts {
+            let kept = slots.filter { existingConvIDs.contains($0.convID) }
+            removed += slots.count - kept.count
+            if !kept.isEmpty { mounts[mount] = kept }
+        }
+        cleaned.mounts = mounts
+        return (cleaned, removed)
+    }
+
+    /// 与 Gemini 侧边栏对账：清理用户已删除的会话。无法读取侧边栏时不做任何修改。
+    @discardableResult
+    func reconcilePoolWithSidebar(openSidebar: Bool = false) -> Int {
+        let existing = axLock.withLock(highPriority: false) {
+            driver.existingSidebarConversationIDs(openSidebar: openSidebar)
+        }
+        guard let existing else { return 0 }
+        var removed = 0
+        try? PrivateStorage.withFileLock(poolLockURL, shared: false) {
+            var store: ConvPoolStore
+            if let data = try? Data(contentsOf: poolURL),
+               let decoded = try? JSONDecoder().decode(ConvPoolStore.self, from: data) {
+                store = decoded
+            } else {
+                store = ConvPoolStore()
+            }
+            let result = Self.pruneMissingSlots(store, existingConvIDs: existing)
+            removed = result.removed
+            if removed > 0, let data = try? JSONEncoder().encode(result.store) {
+                try? PrivateStorage.writePrivateData(data, to: poolURL)
+            }
+        }
+        if removed > 0 {
+            PrivateStorage.logMCP(component: "dock", message: "会话池对账：移除 \(removed) 个已被删除的会话", stateDir: logDir)
+        }
+        return removed
+    }
+
     static func pruneIdleSlots(_ slots: [ConvPoolSlot], maxIdle: Int = maxIdleConvsPerMount) -> [ConvPoolSlot] {
         let busy = slots.filter { $0.state == "busy" }
         let idle = slots.filter { $0.state != "busy" }
@@ -397,6 +442,7 @@ final class DockOrchestrator: @unchecked Sendable {
 
     func preparePool(dir: String, count: Int = 2) -> DockPreparePoolOutcome {
         let safeCount = max(1, min(count, Self.maxIdleConvsPerMount))
+        _ = reconcilePoolWithSidebar(openSidebar: true)
         let resolved = driver.resolveMount(targetDir: dir)
         guard !resolved.mountDir.isEmpty else {
             return DockPreparePoolOutcome(

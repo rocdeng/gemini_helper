@@ -937,6 +937,11 @@ struct RootView: View {
                     .labelsHidden()
                     .pickerStyle(.segmented)
                     .fixedSize()
+                    .onChange(of: controller.activeTab) { _, tab in
+                        if tab == .dock {
+                            claudeDock.refreshEnvironment(reconcilePool: true)
+                        }
+                    }
 
                     GlassActionGroup(spacing: 8) {
                         Button {
@@ -1034,6 +1039,11 @@ struct RootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: controller.showCopyToast)
+        .onAppear {
+            if controller.activeTab == .dock {
+                claudeDock.refreshEnvironment(reconcilePool: true)
+            }
+        }
     }
 
     private var commandWorkspace: some View {

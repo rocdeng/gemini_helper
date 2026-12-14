@@ -1102,6 +1102,19 @@ final class GeminiAXDriver: @unchecked Sendable {
         return ch.count >= 2 ? ch[1] : nil
     }
 
+    /// 读取侧边栏当前实际存在的会话 ID；无法读取时返回 nil（避免误删池记录）。
+    func existingSidebarConversationIDs(openSidebar: Bool = false) -> Set<String>? {
+        guard AXIsProcessTrusted(), let app = getGeminiApp() else { return nil }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        guard let mw = getMainWindow(axApp) else { return nil }
+        var ids = Set(listSidebarConversations(mw).map(\.id))
+        if ids.isEmpty && openSidebar {
+            guard ensureSidebarVisible(axApp), let mw2 = getMainWindow(axApp) else { return nil }
+            ids = Set(listSidebarConversations(mw2).map(\.id))
+        }
+        return ids.isEmpty ? nil : ids
+    }
+
     private func listSidebarConversations(_ mw: AXUIElement) -> [SidebarConvItem] {
         let root = findSidebarContainer(mw) ?? mw
         let depthLimit = (root === mw) ? 16 : 12

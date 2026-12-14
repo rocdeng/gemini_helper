@@ -43,6 +43,7 @@ final class DockMCPService: @unchecked Sendable {
                 "type": "object",
                 "properties": [
                     "task_id": ["type": "string", "description": "可选：查询指定 task_id 的状态与结果路径"],
+                    "reconcile_pool": ["type": "boolean", "description": "可选：先与 Gemini 侧边栏对账，清理已被删除的会话（可能短暂展开侧边栏）"],
                 ],
             ],
             "annotations": ["readOnlyHint": true, "destructiveHint": false],
@@ -287,6 +288,9 @@ final class DockMCPService: @unchecked Sendable {
     }
 
     private func handleStatus(_ args: [String: Any]) -> [String: Any] {
+        if (args["reconcile_pool"] as? NSNumber)?.boolValue == true {
+            _ = orchestrator.reconcilePoolWithSidebar(openSidebar: true)
+        }
         if let tid = args["task_id"] as? String, !tid.isEmpty {
             guard let rec = orchestrator.task(byID: tid) else {
                 return toolResult(["ok": false, "error": "未找到任务 \(tid)"], isError: true)
