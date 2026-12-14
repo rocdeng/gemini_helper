@@ -47,6 +47,47 @@ def append_private_line(path, text):
         file.write(text)
     path.chmod(0o600)
 
+
+LOG_MAX_BYTES = 5_000_000
+
+
+def rotate_if_large(path, max_bytes=LOG_MAX_BYTES):
+    """超过阈值时把日志改名为 .1；只改名，不删除其他文件。"""
+    try:
+        if path.stat().st_size > max_bytes:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
+
+
+def load_or_create_token(state):
+    """读取已保存的 Bearer Token；缺失或非法时生成新的并以私有权限保存。"""
+    path = state / "token"
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+        if len(token) >= 32 and all(c.isalnum() or c in "-_" for c in token):
+            return token
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    import secrets
+
+    ensure_private_dir(state)
+    token = secrets.token_urlsafe(32)
+    write_private_text(path, token)
+    return token
+
+
+def log_mcp(component, message):
+    try:
+        state = Path.home() / ".local/share/gemini-helper"
+        ensure_private_dir(state)
+        ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+        log_path = state / "mcp.log"
+        rotate_if_large(log_path)
+        append_private_line(log_path, f"[{ts}] [{component}] {message}\n")
+    except OSError:
+        pass
+
 MAX_OUTPUT = 64_000
 DEFAULT_TIMEOUT = 120
 MAX_TIMEOUT = 3600
@@ -179,6 +220,7 @@ class CommandRunner:
         finally:
             with self.lock:
                 self.processes.pop(job_id, None)
+        log_mcp("server", f"命令完成 job={job_id} exit={process.returncode} timeout={timed_out} approval={approval} cmd={command} cwd={cwd}")
         payload = {
             "job_id": job_id, "command": command, "args": raw_args, "cwd": str(cwd),
             "executable": executable_path,
@@ -202,6 +244,7 @@ class CommandRunner:
                 self.approval_condition.notify_all()
                 raise ApprovalError("服务已停止，命令未执行", "rejected", executable=executable, cwd=str(cwd))
         ensure_private_dir(self.state)
+        log_mcp("server", f"等待审批 job={job_id} cmd={command} args={args} cwd={cwd}")
         write_private_text(self.pending_file, json.dumps({
             "job_id": job_id, "command": command, "args": args, "cwd": str(cwd),
             "executable": executable, "can_always_allow": Path(executable).name not in HIGH_RISK_COMMANDS,
@@ -214,7 +257,7 @@ class CommandRunner:
                     raise ApprovalError("服务已停止，命令未执行", "rejected", executable=executable, cwd=str(cwd))
                 try:
                     decision = json.loads(self.decision_file.read_text(encoding="utf-8"))
-                except FileNotFoundError:
+                except (FileNotFoundError, ValueError, OSError):
                     decision = {}
                 if decision.get("job_id") == job_id:
                     action = decision.get("action")
@@ -285,7 +328,9 @@ def _tool_result(payload, is_error=False):
 def log_request(request, result, duration_ms):
     state = Path.home() / ".local/share/gemini-helper"
     ensure_private_dir(state)
-    append_private_line(state / "request-log.jsonl", json.dumps({
+    log_path = state / "request-log.jsonl"
+    rotate_if_large(log_path)
+    append_private_line(log_path, json.dumps({
         "ts": time.time(), "duration_ms": duration_ms, "request": request, "result": result,
     }, ensure_ascii=False) + "\n")
 
@@ -338,14 +383,20 @@ def handle_request(req, runner):
 class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path != "/mcp" or self.headers.get("Authorization") != f"Bearer {self.server.token}":
+            log_mcp("server", f"WARN 拒绝未授权 HTTP 请求 path={self.path} client={self.client_address}")
             self.send_error(403)
             return
         try:
             req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+            method = req.get("method") if isinstance(req, dict) else None
+            if method in ("initialize", "tools/list"):
+                log_mcp("server", f"收到 MCP 请求 method={method} id={req.get('id')}")
             resp = handle_request(req, self.server.runner)
         except (ValueError, UnicodeDecodeError) as exc:
+            log_mcp("server", f"ERROR JSON 解析失败: {exc}")
             resp = _error(None, -32700, str(exc))
         except Exception as exc:
+            log_mcp("server", f"ERROR 请求处理异常: {exc}")
             resp = _error(None, -32603, str(exc))
         if resp is None:
             self.send_response(202)
@@ -363,18 +414,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve_http(runner, port):
-    import secrets
-
-    token = secrets.token_urlsafe(32)
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     server.runner = runner
-    server.token = token
     state = Path.home() / ".local/share/gemini-helper"
+    token = load_or_create_token(state)
+    server.token = token
     ensure_private_dir(state)
     write_private_text(state / "server.json", json.dumps({
         "pid": os.getpid(), "roots": [str(root) for root in runner.roots], "token": token,
         "url": f"http://127.0.0.1:{port}/mcp", "version": "0.3.0",
     }, ensure_ascii=False))
+    log_mcp("server", f"本机服务已启动 pid={os.getpid()} url=http://127.0.0.1:{port}/mcp roots={[str(r) for r in runner.roots]}")
     print(f"本机服务已启动：http://127.0.0.1:{port}/mcp；授权范围：{runner.roots}", file=sys.stderr, flush=True)
     stopping = threading.Event()
 
@@ -382,6 +432,7 @@ def serve_http(runner, port):
         if stopping.is_set():
             return
         stopping.set()
+        log_mcp("server", f"收到停止信号，正在关闭服务 pid={os.getpid()}")
         runner.shutdown()
         threading.Thread(target=server.shutdown, daemon=True).start()
 
