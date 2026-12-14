@@ -8,3 +8,6 @@ __pycache__/
 
 # Local app bundle (rebuilt via app/build.sh)
 app/Gemini Helper.app/
+
+# Agent 派活生成的任务交接文件（brief.md / result.md）
+.gemini-task/
