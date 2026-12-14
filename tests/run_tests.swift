@@ -1,0 +1,245 @@
+import Foundation
+
+@main
+struct TestRunner {
+    nonisolated(unsafe) static var passedTests = 0
+    nonisolated(unsafe) static var failedTests = 0
+
+    static func expect(_ condition: Bool, _ message: String, file: String = #file, line: Int = #line) {
+        if condition {
+            passedTests += 1
+        } else {
+            failedTests += 1
+            fputs("FAIL [\(URL(fileURLWithPath: file).lastPathComponent):\(line)] \(message)\n", stderr)
+        }
+    }
+
+    static func runTest(_ name: String, _ body: () throws -> Void) {
+        let beforeFail = failedTests
+        do {
+            try body()
+        } catch {
+            failedTests += 1
+            fputs("FAIL [\(name)] threw error: \(error)\n", stderr)
+        }
+        if failedTests == beforeFail {
+            print("PASS \(name)")
+        }
+    }
+
+    static func httpPostJSON(url: URL, body: [String: Any], headers: [String: String] = [:]) throws -> (Int, Data) {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: config)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let sem = DispatchSemaphore(value: 0)
+        var outStatus = 0
+        var outData = Data()
+        var outErr: Error?
+        session.dataTask(with: req) { data, resp, err in
+            outStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            outData = data ?? Data()
+            outErr = err
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 10)
+        session.invalidateAndCancel()
+        if let err = outErr { throw err }
+        return (outStatus, outData)
+    }
+
+    static func makeTempDir(_ prefix: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func main() {
+        runTest("PrivateStorage permissions & token reuse") {
+            let tmp = try makeTempDir("gh-storage")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+
+            let sub = tmp.appendingPathComponent("priv", isDirectory: true)
+            _ = try PrivateStorage.ensurePrivateDir(sub)
+            let dirAttrs = try FileManager.default.attributesOfItem(atPath: sub.path)
+            let dirMode = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            expect(dirMode == 0o700, "private dir should be 0700, got \(String(dirMode, radix: 8))")
+
+            let file = sub.appendingPathComponent("secret.txt")
+            try PrivateStorage.writePrivateText("hello-swift", to: file)
+            let fileAttrs = try FileManager.default.attributesOfItem(atPath: file.path)
+            let fileMode = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+            expect(fileMode == 0o600, "private file should be 0600, got \(String(fileMode, radix: 8))")
+            expect((try String(contentsOf: file, encoding: .utf8)) == "hello-swift", "content matches")
+
+            let t1 = PrivateStorage.loadOrCreateToken(in: sub)
+            let t2 = PrivateStorage.loadOrCreateToken(in: sub)
+            expect(t1.count >= 32, "token length >= 32")
+            expect(t1 == t2, "token persisted and reused")
+        }
+
+        runTest("CommandRunner multi-root, high-risk guard & real execution") {
+            let tmp = try makeTempDir("gh-cmd")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let rootA = tmp.appendingPathComponent("projectA", isDirectory: true)
+            let outside = tmp.appendingPathComponent("outside", isDirectory: true)
+            let stateDir = tmp.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+
+            let runner = try CommandRunner(roots: [rootA.path], stateDir: stateDir, approvalTimeout: 5)
+
+            let okCwd = try runner.resolveCwd(rootA.path)
+            expect(okCwd.path == rootA.resolvingSymlinksInPath().path, "inside root allowed")
+
+            var rejectedOutside = false
+            do {
+                _ = try runner.resolveCwd(outside.path)
+            } catch {
+                rejectedOutside = true
+            }
+            expect(rejectedOutside, "outside root must be rejected")
+
+            runner.saveCommandPermission(cwd: okCwd.path, executable: "/bin/rm")
+            expect(!runner.isCommandAllowed(cwd: okCwd.path, executable: "/bin/rm"), "rm must never be always_allow")
+
+            runner.onPendingChanged = { pending in
+                guard let pending else { return }
+                DispatchQueue.global().async {
+                    _ = runner.submitDecision(jobID: pending.job_id, action: "allow_once")
+                }
+            }
+            var args: [String: Any] = [
+                "command": "/bin/echo",
+                "args": ["pure-swift-ok"],
+                "cwd": rootA.path,
+            ]
+            let res = try runner.run(arguments: &args)
+            expect((res["exit_code"] as? Int32) == 0, "echo exit code 0")
+            expect((res["stdout"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "pure-swift-ok", "echo stdout matches")
+            expect((res["approval"] as? String) == "once", "approval recorded as once")
+        }
+
+        runTest("CommandMCPService JSON-RPC tool isolation & HTTP Bearer auth") {
+            let tmp = try makeTempDir("gh-cmd-http")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let rootDir = tmp.appendingPathComponent("repo", isDirectory: true)
+            let stateDir = tmp.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+
+            let svc = try CommandMCPService(roots: [rootDir.path], port: 0, stateDir: stateDir)
+
+            // Direct JSON-RPC isolation verification (works in offline sandbox too)
+            let listResp = svc.runner.handleJSONRPC(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
+            let tools = ((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+            let names = tools.compactMap { $0["name"] as? String }
+            expect(names == ["run_command"], "command channel must expose ONLY run_command, got \(names)")
+
+            let unknownResp = svc.runner.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "dispatch", "arguments": ["dir": rootDir.path, "brief": "hi"]],
+            ])
+            expect(unknownResp?["error"] != nil, "dispatch must be rejected on command channel")
+
+            // Optional live loopback HTTP test when environment allows local socket bind
+            do {
+                try svc.start()
+                defer { svc.stop() }
+                let url = URL(string: "http://127.0.0.1:\(svc.boundPort)/mcp")!
+                let (statusNoAuth, _) = try httpPostJSON(url: url, body: ["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
+                expect(statusNoAuth == 403, "missing bearer token must return 403, got \(statusNoAuth)")
+                let (statusAuth, _) = try httpPostJSON(
+                    url: url,
+                    body: ["jsonrpc": "2.0", "id": 2, "method": "tools/list"],
+                    headers: ["Authorization": "Bearer \(svc.token)"]
+                )
+                expect(statusAuth == 200, "valid bearer token must return 200, got \(statusAuth)")
+            } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EPERM) {
+                print("NOTE skipping live socket bind in sandbox (EPERM)")
+            }
+        }
+
+        runTest("GeminiAXDriver protobuf, mount matching & UI matchers") {
+            let aliasBytes = Array("user_12345".utf8)
+            let pb = Data([0x22, UInt8(aliasBytes.count)] + aliasBytes)
+            expect(GeminiAXDriver.parseActiveUserAlias(from: pb) == "user_12345", "protobuf field 4 parsed")
+            expect(GeminiAXDriver.parseActiveUserAlias(from: Data([0x22, 0x05, 0x41])) == nil, "truncated protobuf rejected")
+
+            expect(!GeminiAXDriver.isAllowedMountRoot("/"), "root / rejected")
+            expect(!GeminiAXDriver.isAllowedMountRoot("/Users"), "/Users rejected")
+            expect(GeminiAXDriver.isAllowedMountRoot("/Users/alice/Coding"), "normal dir allowed")
+
+            let best = GeminiAXDriver.findBestConnectedRoot(
+                targetCanonical: "/Users/alice/Coding/myproj/sub",
+                roots: ["/Users/alice/Coding", "/Users/alice/Coding/myproj"]
+            )
+            expect(best == "/Users/alice/Coding/myproj", "longest prefix root wins")
+
+            let steps = GeminiAXDriver.computeDesktopRestoreSteps(geminiPrevState: "minimized", hasPrevNonGeminiApp: true, hasPrevFocus: true)
+            expect(steps == ["minimize_gemini", "reactivate_prev_app", "restore_prev_focus"], "restore steps match")
+
+            expect(GeminiAXDriver.toolConfirmationName("要运行“run_command”吗？") == "run_command", "Chinese tool confirm matched")
+            expect(GeminiAXDriver.toolConfirmationName("Do you want to run \"git_status\"?") == "git_status", "English tool confirm matched")
+            expect(GeminiAXDriver.isAllowConfirmationButton(id: "tab_stop_允许", title: "", desc: ""), "allow button id matched")
+            expect(GeminiAXDriver.isAllowConfirmationButton(id: "", title: "Allow, always", desc: ""), "allow button title matched")
+        }
+
+        runTest("DockOrchestrator DONE marker, truncation & pool pruning") {
+            expect(DockOrchestrator.resultHasDoneMarker("报告完成\nDONE\n\n"), "DONE on last non-empty line")
+            expect(!DockOrchestrator.resultHasDoneMarker("报告完成\nDONE.\n"), "DONE with punctuation rejected")
+            expect(!DockOrchestrator.resultHasDoneMarker("进行中..."), "missing DONE rejected")
+
+            let longText = String(repeating: "a", count: 200)
+            let trimmed = DockOrchestrator.trimResultContent(longText, maxChars: 50)
+            expect(trimmed.contains("前文已截断") && trimmed.hasSuffix(String(repeating: "a", count: 50)), "result tail trimmed")
+
+            let slots = [
+                ConvPoolSlot(convID: "busy1", state: "busy", taskID: "t1", reservedUntil: 9999, lastUsedAt: 1, createdAt: 1),
+                ConvPoolSlot(convID: "idle1", state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: 10, createdAt: 1),
+                ConvPoolSlot(convID: "idle2", state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: 30, createdAt: 1),
+                ConvPoolSlot(convID: "idle3", state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: 20, createdAt: 1),
+                ConvPoolSlot(convID: "idle4", state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: 40, createdAt: 1),
+            ]
+            let pruned = DockOrchestrator.pruneIdleSlots(slots, maxIdle: 3)
+            let ids = pruned.map(\.convID)
+            expect(ids == ["busy1", "idle4", "idle2", "idle3"], "keeps busy + 3 newest idle, got \(ids)")
+        }
+
+        runTest("DockMCPService JSON-RPC tool isolation (dispatch / followup / status ONLY)") {
+            let tmp = try makeTempDir("gh-dock-http")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let orch = DockOrchestrator(stateDir: tmp.appendingPathComponent("dock"), logDir: tmp)
+            let svc = DockMCPService(orchestrator: orch, port: 0, logDir: tmp)
+
+            let listResp = svc.handleJSONRPC(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
+            let tools = ((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
+            let names = tools.compactMap { $0["name"] as? String }
+            expect(names == ["dispatch", "followup", "status"], "dock channel must expose ONLY dispatch/followup/status, got \(names)")
+
+            let rejectResp = svc.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "run_command", "arguments": ["command": "pwd", "cwd": tmp.path]],
+            ])
+            expect(rejectResp?["error"] != nil, "run_command must be rejected on dock channel")
+
+            do {
+                try svc.start()
+                defer { svc.stop() }
+                let url = URL(string: "http://127.0.0.1:\(svc.boundPort)/mcp")!
+                let (status, _) = try httpPostJSON(url: url, body: ["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
+                expect(status == 200, "dock tools/list over HTTP returns 200")
+            } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EPERM) {
+                print("NOTE skipping live socket bind in sandbox (EPERM)")
+            }
+        }
+
+        print("\nSummary: \(passedTests) passed, \(failedTests) failed")
+        exit(failedTests == 0 ? 0 : 1)
+    }
+}
