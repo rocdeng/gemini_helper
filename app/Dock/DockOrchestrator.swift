@@ -300,7 +300,7 @@ final class DockOrchestrator: @unchecked Sendable {
         return out
     }
 
-    /// 当前至少有一个空闲槽位的挂载目录，用于派发时优先选择。
+    /// 当前至少有一个空闲会话的挂载目录，用于派发时优先选择。
     private func idleSlotMounts() -> Set<String> {
         var result = Set<String>()
         for (mount, slots) in loadPool().mounts where slots.contains(where: { $0.state != "busy" }) {
@@ -404,13 +404,13 @@ final class DockOrchestrator: @unchecked Sendable {
                 mountDir: "",
                 createdConvIDs: [],
                 totalSlots: 0,
-                message: "目录 \(dir) 尚未在 Gemini「设置 → 任务 → 关联的文件夹」中授权，请先在 Gemini.app 添加后再建槽。"
+                message: "目录 \(dir) 尚未在 Gemini「设置 → 任务 → 关联的文件夹」中授权，请先在 Gemini.app 添加后再预建会话。"
             )
         }
         let mountDir = resolved.mountDir
         var created: [String] = []
         var lastError = ""
-        PrivateStorage.logMCP(component: "dock", message: "开始预建会话槽位 mount=\(mountDir) count=\(safeCount)", stateDir: logDir)
+        PrivateStorage.logMCP(component: "dock", message: "开始预建会话 mount=\(mountDir) count=\(safeCount)", stateDir: logDir)
 
         for i in 0..<safeCount {
             let res = axLock.withLock(highPriority: true) {
@@ -435,10 +435,10 @@ final class DockOrchestrator: @unchecked Sendable {
                         store.mounts[mountDir] = slots
                     }
                 }
-                PrivateStorage.logMCP(component: "dock", message: "预建槽位 \(i + 1)/\(safeCount) 成功 conv=\(res.convID)", stateDir: logDir)
+                PrivateStorage.logMCP(component: "dock", message: "预建会话 \(i + 1)/\(safeCount) 成功 conv=\(res.convID)", stateDir: logDir)
             } else {
                 lastError = res.error
-                PrivateStorage.logMCP(component: "dock", message: "ERROR 预建槽位 \(i + 1)/\(safeCount) 失败 code=\(res.code) \(res.error)", stateDir: logDir)
+                PrivateStorage.logMCP(component: "dock", message: "ERROR 预建会话 \(i + 1)/\(safeCount) 失败 code=\(res.code) \(res.error)", stateDir: logDir)
                 break
             }
             if i + 1 < safeCount {
@@ -455,7 +455,7 @@ final class DockOrchestrator: @unchecked Sendable {
             mountDir: mountDir,
             createdConvIDs: created,
             totalSlots: total,
-            message: "已为 \(mountDir) 预建 \(created.count) 个槽位（当前可用池共 \(total) 个）"
+            message: "已为 \(mountDir) 预建 \(created.count) 个会话（当前可复用会话共 \(total) 个）"
         )
     }
 
@@ -518,7 +518,7 @@ final class DockOrchestrator: @unchecked Sendable {
         }
         let resolvedMount = driver.resolveMount(targetDir: canonDir, idleSlotMounts: idleSlotMounts())
         guard !resolvedMount.mountDir.isEmpty else {
-            return (false, "", "目录 \(canonDir) 未在 Gemini 已连接文件夹中，请先在 Gemini 添加并预建槽位")
+            return (false, "", "目录 \(canonDir) 未在 Gemini 已连接文件夹中，请先在 Gemini 添加并预建会话")
         }
         let mountDir = resolvedMount.mountDir
 
@@ -595,7 +595,7 @@ final class DockOrchestrator: @unchecked Sendable {
                 dir: canonDir,
                 mountDir: "",
                 resultPath: "",
-                message: "目录 \(canonDir) 未在 Gemini 已连接文件夹中。请先在 Gemini「设置 → 任务 → 关联的文件夹」添加父目录，再在 Gemini Helper「Claude 派活」页预建槽位。",
+                message: "目录 \(canonDir) 未在 Gemini 已连接文件夹中。请先在 Gemini「设置 → 任务 → 关联的文件夹」添加父目录，再在 Gemini Helper「Agent 派活」页预建会话。",
                 started: started
             )
         }
@@ -696,8 +696,8 @@ final class DockOrchestrator: @unchecked Sendable {
                 continue
             }
             if dispatchRes.code == 13 && dispatchRes.poolAllBusy && Date() < waitSlotDeadline {
-                PrivateStorage.logMCP(component: "dock", message: "槽位全忙 task=\(taskID)，等待空闲槽位…", stateDir: logDir)
-                record.message = "会话池全部忙碌，等待空闲槽位…"
+                PrivateStorage.logMCP(component: "dock", message: "会话全忙 task=\(taskID)，等待空闲会话…", stateDir: logDir)
+                record.message = "所有会话都在忙碌，等待空闲会话…"
                 record.updatedAt = Date().timeIntervalSince1970
                 upsertTask(record)
                 Thread.sleep(forTimeInterval: 5.0)

@@ -8,7 +8,7 @@ final class DockMCPService: @unchecked Sendable {
     static let toolsSchema: [[String: Any]] = [
         [
             "name": "dispatch",
-            "description": "向本机 Gemini.app 派发后台任务（零弹窗复用已预建的会话槽位）。默认同步等待 result.md 写入 DONE 后返回结果；设 wait=false 可立即返回 task_id，避免长任务超时，之后用 status 轮询获取结果。任务书应只写目标、范围和边界，不要自行补充实现方案、升级问题等级或添加用户未要求的约束；处理已有审查结果时直接说'按审查结果修复'即可。",
+            "description": "向本机 Gemini.app 派发后台任务（零弹窗复用已预建的会话）。默认同步等待 result.md 写入 DONE 后返回结果；设 wait=false 可立即返回 task_id，避免长任务超时，之后用 wait_for_task 阻塞等待结果（不要只查一次 status 就结束）。任务书应只写目标、范围和边界，不要自行补充实现方案、升级问题等级或添加用户未要求的约束；处理已有审查结果时直接说'按审查结果修复'即可。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -23,7 +23,7 @@ final class DockMCPService: @unchecked Sendable {
         ],
         [
             "name": "followup",
-            "description": "在已有任务的原 Gemini.app 会话中继续追问，沿用上下文并返回新写入的结果文件。追问内容同样只写目标、范围和边界，不要自行补充实现方案或升级问题等级。设 wait=false 可立即返回 task_id，之后用 status 轮询获取结果。",
+            "description": "在已有任务的原 Gemini.app 会话中继续追问，沿用上下文并返回新写入的结果文件。追问内容同样只写目标、范围和边界，不要自行补充实现方案或升级问题等级。设 wait=false 可立即返回 task_id，之后用 wait_for_task 阻塞等待结果。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -38,12 +38,25 @@ final class DockMCPService: @unchecked Sendable {
         ],
         [
             "name": "status",
-            "description": "查看派活通道状态、Gemini.app 状态、会话槽位与最近任务。传 task_id 可查询指定任务；任务完成时返回 result.md 的完整内容，适合异步轮询。",
+            "description": "查询派活通道和任务的当前快照，立即返回，不会等待。任务完成时附带 result.md 内容。要等待任务完成请调用 wait_for_task。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "task_id": ["type": "string", "description": "可选：查询指定 task_id 的状态与结果路径"],
                 ],
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false],
+        ],
+        [
+            "name": "wait_for_task",
+            "description": "阻塞等待任务完成，最多等待 timeout_sec 秒。任务完成或失败时返回最终状态和 result.md 内容；超时仍未完成会返回 still_running=true，此时应再次调用本工具继续等待，不要结束任务让用户手动查询。",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "task_id": ["type": "string", "description": "dispatch 或 followup 返回的 task_id"],
+                    "timeout_sec": ["type": "number", "description": "本次最多等待秒数，默认 120，最大 600"],
+                ],
+                "required": ["task_id"],
             ],
             "annotations": ["readOnlyHint": true, "destructiveHint": false],
         ],
@@ -154,6 +167,8 @@ final class DockMCPService: @unchecked Sendable {
             return ["jsonrpc": "2.0", "id": reqID, "result": handleFollowup(args)]
         case "status":
             return ["jsonrpc": "2.0", "id": reqID, "result": handleStatus(args)]
+        case "wait_for_task":
+            return ["jsonrpc": "2.0", "id": reqID, "result": handleWaitForTask(args)]
         default:
             return rpcError(id: reqID, code: -32601, message: "未知工具: \(name)")
         }
@@ -320,6 +335,61 @@ final class DockMCPService: @unchecked Sendable {
             "mcp_url": "http://127.0.0.1:\(boundPort)/mcp",
         ]
         return toolResult(payload, isError: false)
+    }
+
+    private func handleWaitForTask(_ args: [String: Any]) -> [String: Any] {
+        let tid = (args["task_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tid.isEmpty else {
+            return toolResult(["ok": false, "error": "缺少 task_id"], isError: true)
+        }
+        let requested = (args["timeout_sec"] as? NSNumber)?.doubleValue ?? 120
+        let timeout = max(1.0, min(requested, 600.0))
+        let deadline = Date().addingTimeInterval(timeout)
+
+        while true {
+            guard let rec = orchestrator.task(byID: tid) else {
+                return toolResult(["ok": false, "error": "未找到任务 \(tid)"], isError: true)
+            }
+
+            var payload: [String: Any] = [
+                "ok": rec.status == "done",
+                "task_id": rec.taskID,
+                "status": rec.status,
+                "dir": rec.dir,
+                "mount_dir": rec.mountDir,
+                "conv_id": rec.convID,
+                "result_path": rec.resultPath,
+                "message": rec.message,
+                "exit_code": rec.exitCode as Any,
+            ]
+
+            switch rec.status {
+            case "done":
+                if let data = try? Data(contentsOf: URL(fileURLWithPath: rec.resultPath)),
+                   let content = String(data: data, encoding: .utf8), !content.isEmpty {
+                    payload["result"] = content
+                } else if let preview = rec.resultPreview {
+                    payload["result"] = preview
+                }
+                return toolResult(payload, isError: false)
+            case "error", "timeout", "stopped":
+                if let preview = rec.resultPreview, !preview.isEmpty {
+                    payload["result"] = preview
+                }
+                return toolResult(payload, isError: true)
+            default:
+                break
+            }
+
+            if Date() >= deadline {
+                payload["ok"] = true
+                payload["still_running"] = true
+                payload["waited_sec"] = timeout
+                payload["message"] = "任务仍在执行。请再次调用 wait_for_task 继续等待，不要结束任务让用户手动查询。"
+                return toolResult(payload, isError: false)
+            }
+            Thread.sleep(forTimeInterval: 1.0)
+        }
     }
 
     private func formatOutcome(_ outcome: DockDispatchOutcome) -> [String: Any] {

@@ -241,7 +241,7 @@ struct TestRunner {
             let listResp = svc.handleJSONRPC(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
             let tools = ((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
             let names = tools.compactMap { $0["name"] as? String }
-            expect(names == ["dispatch", "followup", "status"], "dock channel must expose ONLY dispatch/followup/status, got \(names)")
+            expect(names == ["dispatch", "followup", "status", "wait_for_task"], "dock channel must expose dispatch/followup/status/wait_for_task, got \(names)")
 
             let rejectResp = svc.handleJSONRPC([
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -258,6 +258,53 @@ struct TestRunner {
             } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EPERM) {
                 print("NOTE skipping live socket bind in sandbox (EPERM)")
             }
+        }
+
+        runTest("DockMCPService wait_for_task blocks for done and reports still running") {
+            let tmp = try makeTempDir("gh-dock-wait")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let orch = DockOrchestrator(stateDir: tmp.appendingPathComponent("dock"), logDir: tmp)
+            let svc = DockMCPService(orchestrator: orch, port: 0, logDir: tmp)
+
+            let doneDir = tmp.appendingPathComponent("done-task", isDirectory: true)
+            try FileManager.default.createDirectory(at: doneDir, withIntermediateDirectories: true)
+            let doneResult = doneDir.appendingPathComponent("result.md")
+            try "完成报告\nDONE\n".write(to: doneResult, atomically: true, encoding: .utf8)
+            let now = Date().timeIntervalSince1970
+            orch.upsertTaskForAsync(DockTaskRecord(
+                taskID: "done-task", dir: tmp.path, mountDir: tmp.path, convID: "c1",
+                status: "done", exitCode: 0, message: "任务已完成", dispatchMode: "",
+                briefPath: tmp.appendingPathComponent("brief.md").path,
+                resultPath: doneResult.path,
+                startedAt: now, updatedAt: now, finishedAt: now,
+                continueCount: 0, autoContinueTotal: 0, isFollowup: false, resultPreview: nil
+            ))
+
+            let doneResp = svc.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "wait_for_task", "arguments": ["task_id": "done-task"]],
+            ])
+            let doneText = ((doneResp?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+            expect(doneText.contains("完成报告"), "wait_for_task returns result content")
+            expect(doneText.contains("\"status\":\"done\"") || doneText.contains("\"status\": \"done\""), "done status included")
+
+            orch.upsertTaskForAsync(DockTaskRecord(
+                taskID: "run-task", dir: tmp.path, mountDir: tmp.path, convID: "c2",
+                status: "running", exitCode: nil, message: "执行中", dispatchMode: "",
+                briefPath: tmp.appendingPathComponent("brief.md").path,
+                resultPath: tmp.appendingPathComponent("missing-result.md").path,
+                startedAt: now, updatedAt: now, finishedAt: nil,
+                continueCount: 0, autoContinueTotal: 0, isFollowup: false, resultPreview: nil
+            ))
+            let started = Date()
+            let runResp = svc.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "wait_for_task", "arguments": ["task_id": "run-task", "timeout_sec": 1]],
+            ])
+            let elapsed = Date().timeIntervalSince(started)
+            let runText = ((runResp?["result"] as? [String: Any])?["content"] as? [[String: Any]])?.first?["text"] as? String ?? ""
+            expect(runText.contains("\"still_running\":true") || runText.contains("\"still_running\": true"), "running task reports still_running")
+            expect(elapsed >= 0.9 && elapsed < 4, "wait_for_task respects timeout, elapsed=\(elapsed)")
         }
 
         print("\nSummary: \(passedTests) passed, \(failedTests) failed")

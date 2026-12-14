@@ -139,7 +139,7 @@ final class ClaudeDockController: ObservableObject {
         }
         guard !isPreparingPool else { return }
         isPreparingPool = true
-        showBanner("正在为 \(URL(fileURLWithPath: target).lastPathComponent) 预建 \(count) 个复用会话槽位…", isError: false)
+        showBanner("正在为 \(URL(fileURLWithPath: target).lastPathComponent) 预建 \(count) 个可复用会话…", isError: false)
         let orch = orchestrator
         DispatchQueue.global(qos: .userInitiated).async {
             let outcome = orch.preparePool(dir: target, count: count)
@@ -340,7 +340,7 @@ struct ClaudeDockWorkspaceView: View {
                     Picker("挂载目录", selection: $dock.selectedFolder) {
                         ForEach(dock.connectedFolders, id: \.self) { folder in
                             let count = dock.poolSlots[folder] ?? 0
-                            Text("\(URL(fileURLWithPath: folder).lastPathComponent)（\(count) 槽位）")
+                            Text("\(URL(fileURLWithPath: folder).lastPathComponent)（\(count) 会话）")
                                 .tag(folder)
                         }
                     }
@@ -350,12 +350,21 @@ struct ClaudeDockWorkspaceView: View {
 
                 GlassActionGroup(spacing: 8) {
                     Button {
-                        dock.preparePool(count: 2)
+                        dock.preparePool(count: 1)
                     } label: {
-                        Label(dock.isPreparingPool ? "建槽中…" : "预建 2 槽位", systemImage: "rectangle.stack.badge.plus")
+                        Label(dock.isPreparingPool ? "建会话中…" : "预建 1 会话", systemImage: "rectangle.stack.badge.plus")
                             .font(.caption.weight(.medium))
                     }
                     .liquidGlassButton(prominent: (dock.poolSlots[dock.selectedFolder] ?? 0) == 0 && !dock.connectedFolders.isEmpty)
+                    .disabled(dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
+
+                    Button {
+                        dock.preparePool(count: 2)
+                    } label: {
+                        Label("预建 2 会话", systemImage: "rectangle.stack.fill.badge.plus")
+                            .font(.caption.weight(.medium))
+                    }
+                    .liquidGlassButton()
                     .disabled(dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
 
                     Menu {
@@ -553,7 +562,7 @@ struct ClaudeDockWorkspaceView: View {
                             Text("等待 Claude 派发任务")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
-                            Text("首次使用请在上方为目标父目录点击「预建 2 槽位」，随后点击「复制接入命令」注册到 Claude Code")
+                            Text("首次使用请在上方为目标父目录点击「预建 1 会话」，随后点击「复制接入命令」注册到 Claude Code 或 Kiro CLI")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                                 .multilineTextAlignment(.center)

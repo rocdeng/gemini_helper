@@ -262,8 +262,8 @@ final class GeminiAXDriver: @unchecked Sendable {
         return best
     }
 
-    /// 在能覆盖目标目录的已连接文件夹中，优先选择已有空闲槽位的挂载目录；
-    /// 都没有槽位时退回最长匹配。
+    /// 在能覆盖目标目录的已连接文件夹中，优先选择已有空闲会话的挂载目录；
+    /// 都没有空闲会话时退回最长匹配。
     static func findBestMountRoot(
         targetCanonical: String,
         roots: [String],
@@ -402,7 +402,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             return AXDriverResult(
                 ok: false,
                 code: 13,
-                error: "目录 \(absDir) 未在 Gemini 已连接目录中，请先在 Gemini「设置 → 任务 → 关联的文件夹」添加后再建槽。",
+                error: "目录 \(absDir) 未在 Gemini 已连接目录中，请先在 Gemini「设置 → 任务 → 关联的文件夹」添加后再预建会话。",
                 folderMode: "unconnected",
                 targetDir: absDir
             )
@@ -434,10 +434,10 @@ final class GeminiAXDriver: @unchecked Sendable {
         if !conn.ok {
             return AXDriverResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", targetDir: absDir, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
         }
-        let initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
+        let initPrompt = "[gapp-pool] 初始化后台可复用会话（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
         let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
         if !sent.ok {
-            return AXDriverResult(ok: false, code: 14, error: sent.error ?? "初始化槽位发送失败", mountDir: bestRoot, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
+            return AXDriverResult(ok: false, code: 14, error: sent.error ?? "初始化会话发送失败", mountDir: bestRoot, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
         }
         var newConvId = ""
         _ = waitUntil(timeoutSec: 5.0, intervalMs: 120) {
@@ -452,7 +452,7 @@ final class GeminiAXDriver: @unchecked Sendable {
         return AXDriverResult(
             ok: true,
             code: 0,
-            message: "已预建挂载 \(bestRoot) 的复用会话槽位",
+            message: "已预建挂载 \(bestRoot) 的可复用会话",
             folderMode: conn.mode,
             mountDir: bestRoot,
             targetDir: absDir,
@@ -494,7 +494,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             return AXDriverResult(
                 ok: false,
                 code: 13,
-                error: "目标目录 \(absDir) 不在任何已连接父目录内。请先在 Gemini「设置 → 任务 → 关联的文件夹」添加父目录，然后在 Gemini Helper 中点击「预建槽位」。",
+                error: "目标目录 \(absDir) 不在任何已连接父目录内。请先在 Gemini「设置 → 任务 → 关联的文件夹」添加父目录，然后在 Gemini Helper 中点击「预建 1 会话」。",
                 folderMode: "unconnected",
                 targetDir: absDir
             )
@@ -561,7 +561,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             return AXDriverResult(
                 ok: true,
                 code: 0,
-                message: "任务已通过菜单建槽派发到 Gemini.app",
+                message: "任务已通过菜单新建会话派发到 Gemini.app",
                 folderMode: folderMode,
                 mountDir: conn.mountDir,
                 targetDir: absDir,
@@ -579,7 +579,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             return AXDriverResult(
                 ok: false,
                 code: 13,
-                error: reuse.error ?? "未找到可复用的空闲已挂载会话，请先在 Gemini Helper 的「Claude 派活」页执行一次预建槽位。",
+                error: reuse.error ?? "未找到可复用的空闲已挂载会话，请先在 Gemini Helper 的「Agent 派活」页预建会话。",
                 folderMode: folderMode,
                 mountDir: resolvedMount,
                 targetDir: absDir,
@@ -1423,7 +1423,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             ok: false,
             convId: nil,
             skippedBusyCount: skippedBusy,
-            error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。请先在 Gemini Helper 的「Claude 派活」页执行一次预建槽位。"
+            error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。请先在 Gemini Helper 的「Agent 派活」页预建会话。"
         )
     }
 
