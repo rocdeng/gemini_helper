@@ -37,8 +37,36 @@ if [[ ! -f "$ROOT/Resources/AppIcon.icns" ]]; then
   xcrun swift "$ROOT/generate_icon.swift" "$ROOT/Resources"
 fi
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-xcrun swiftc -O -whole-module-optimization "$ROOT/main.swift" -o "$APP/Contents/MacOS/GeminiHelper"
+
+# 1. Compile pure-Swift unified main app (zero Python runtime dependency)
+APP_SOURCES=(
+  "$ROOT/main.swift"
+  "$ROOT/Shared/PrivateStorage.swift"
+  "$ROOT/Server/LocalHTTPServer.swift"
+  "$ROOT/Command/CommandRunner.swift"
+  "$ROOT/Dock/GeminiAXDriver.swift"
+  "$ROOT/Dock/DockOrchestrator.swift"
+  "$ROOT/Dock/DockMCPService.swift"
+  "$ROOT/Dock/DockView.swift"
+)
+
+xcrun swiftc -O -whole-module-optimization \
+  -framework ApplicationServices \
+  -framework Cocoa \
+  -framework SwiftUI \
+  -framework ServiceManagement \
+  -framework Security \
+  "${APP_SOURCES[@]}" \
+  -o "$APP/Contents/MacOS/GeminiHelper"
 strip -x "$APP/Contents/MacOS/GeminiHelper"
+
+# 2. Compile pure-Swift native stdio-to-HTTP bridge binary
+xcrun swiftc -O -whole-module-optimization \
+  -framework Foundation \
+  "$ROOT/Bridge/main.swift" \
+  -o "$APP/Contents/MacOS/GeminiHelperBridge"
+strip -x "$APP/Contents/MacOS/GeminiHelperBridge"
+
 cat > "$APP/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,24 +77,47 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>GeminiHelper</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.4.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>
 EOF
 
+# Sign nested executable first, then the outer .app bundle
+codesign --force --sign "$FINGERPRINT" --timestamp=none "$APP/Contents/MacOS/GeminiHelperBridge"
 codesign --force --sign "$FINGERPRINT" --timestamp=none "$APP"
 codesign --verify --deep --strict "$APP"
 
-if pgrep -f '^/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelper$' >/dev/null; then
-  osascript -e 'tell application "GeminiHelper" to quit' >/dev/null
+running_app_pids() {
+  ps -axo pid=,command= | awk -v target="$INSTALL/Contents/MacOS/GeminiHelper" '
+    {
+      pid = $1
+      $1 = ""
+      sub(/^[[:space:]]+/, "")
+      if ($0 == target) print pid
+    }
+  '
+}
+
+PIDS="$(running_app_pids)"
+if [[ -n "$PIDS" ]]; then
+  osascript -e 'tell application "Gemini Helper" to quit' >/dev/null 2>&1 || true
+  osascript -e 'tell application "GeminiHelper" to quit' >/dev/null 2>&1 || true
   RESTORE=true
-  for _ in {1..50}; do
-    pgrep -f '^/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelper$' >/dev/null || break
+  for _ in {1..30}; do
+    [[ -z "$(running_app_pids)" ]] && break
     sleep 0.1
   done
-  if pgrep -f '^/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelper$' >/dev/null; then
+  PIDS="$(running_app_pids)"
+  if [[ -n "$PIDS" ]]; then
+    kill -TERM $PIDS 2>/dev/null || true
+    for _ in {1..30}; do
+      [[ -z "$(running_app_pids)" ]] && break
+      sleep 0.1
+    done
+  fi
+  if [[ -n "$(running_app_pids)" ]]; then
     printf '请先退出 /Applications 中的 Gemini Helper，再重新构建。\n' >&2
     exit 1
   fi

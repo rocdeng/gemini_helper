@@ -1,0 +1,572 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class ClaudeDockController: ObservableObject {
+    @Published var isRunning = false
+    @Published var statusText = "派活通道已停止"
+    @Published var isAccessibilityTrusted = false
+    @Published var isGeminiInstalled = false
+    @Published var isGeminiRunning = false
+    @Published var connectedFolders: [String] = []
+    @Published var selectedFolder: String = "" {
+        didSet {
+            if oldValue != selectedFolder && !isPreparingPool {
+                clearBanner()
+            }
+        }
+    }
+    @Published var poolSlots: [String: Int] = [:]
+    @Published var tasks: [DockTaskRecord] = []
+    @Published var selectedTaskID: String?
+    @Published var hoveredTaskID: String?
+    @Published var isPreparingPool = false
+    @Published var bannerMessage = ""
+    @Published var bannerIsError = false
+    @Published var justCopiedEndpoint = false
+
+    enum AgentKind {
+        case claude, kiro
+    }
+
+    let orchestrator: DockOrchestrator
+    private var mcpService: DockMCPService?
+    private var timer: Timer?
+    private var bannerDismissWorkItem: DispatchWorkItem?
+
+    var selectedTask: DockTaskRecord? {
+        tasks.first { $0.taskID == selectedTaskID }
+    }
+
+    var endpointURL: String {
+        "http://127.0.0.1:\(mcpService?.boundPort ?? DockMCPService.defaultPort)/mcp"
+    }
+
+    var activeTaskCount: Int {
+        tasks.filter { $0.status == "running" }.count
+    }
+
+    init() {
+        self.orchestrator = DockOrchestrator()
+        self.tasks = orchestrator.listTasks()
+        self.selectedTaskID = tasks.first?.taskID
+        self.orchestrator.onTasksChanged = { [weak self] updated in
+            Task { @MainActor in
+                guard let self else { return }
+                self.tasks = updated
+                if self.selectedTaskID == nil || !updated.contains(where: { $0.taskID == self.selectedTaskID }) {
+                    self.selectedTaskID = updated.first?.taskID
+                }
+                self.poolSlots = self.orchestrator.allPoolSlotCounts()
+            }
+        }
+        refreshEnvironment()
+        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshEnvironment() }
+        }
+    }
+
+    func refreshEnvironment() {
+        let check = orchestrator.driver.check()
+        isAccessibilityTrusted = check.trusted
+        isGeminiInstalled = check.geminiInstalled
+        isGeminiRunning = check.geminiRunning
+        connectedFolders = check.connectedFolders
+        poolSlots = orchestrator.allPoolSlotCounts()
+        if selectedFolder.isEmpty || !connectedFolders.contains(selectedFolder) {
+            selectedFolder = connectedFolders.first ?? ""
+        }
+    }
+
+    func start() {
+        guard !isRunning else { return }
+        let service = DockMCPService(orchestrator: orchestrator, port: DockMCPService.defaultPort)
+        do {
+            try service.start()
+            mcpService = service
+            isRunning = true
+            statusText = "派活通道运行中 (:\(service.boundPort))"
+            bannerMessage = ""
+        } catch {
+            isRunning = false
+            statusText = "派活通道启动失败"
+            bannerMessage = error.localizedDescription
+            bannerIsError = true
+        }
+    }
+
+    func stop() {
+        mcpService?.stop()
+        mcpService = nil
+        isRunning = false
+        statusText = "派活通道已停止"
+    }
+
+    func openAccessibilitySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    func showBanner(_ message: String, isError: Bool, autoDismissSec: Double? = nil) {
+        bannerDismissWorkItem?.cancel()
+        bannerDismissWorkItem = nil
+        bannerMessage = message
+        bannerIsError = isError
+        if let delay = autoDismissSec {
+            let work = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    guard let self, !self.isPreparingPool else { return }
+                    self.bannerMessage = ""
+                }
+            }
+            bannerDismissWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
+    func clearBanner() {
+        bannerDismissWorkItem?.cancel()
+        bannerDismissWorkItem = nil
+        bannerMessage = ""
+    }
+
+    func preparePool(count: Int = 2) {
+        let target = selectedFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else {
+            showBanner("请先在 Gemini「设置 → 任务 → 关联的文件夹」添加至少一个项目目录", isError: true)
+            return
+        }
+        guard !isPreparingPool else { return }
+        isPreparingPool = true
+        showBanner("正在为 \(URL(fileURLWithPath: target).lastPathComponent) 预建 \(count) 个复用会话槽位…", isError: false)
+        let orch = orchestrator
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = orch.preparePool(dir: target, count: count)
+            Task { @MainActor in
+                self.isPreparingPool = false
+                self.showBanner(outcome.message, isError: !outcome.ok, autoDismissSec: outcome.ok ? 6.0 : nil)
+                self.refreshEnvironment()
+            }
+        }
+    }
+
+    func stopTask(_ task: DockTaskRecord) {
+        let orch = orchestrator
+        let tid = task.taskID
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = orch.stopTask(taskID: tid)
+            Task { @MainActor in
+                self.showBanner(res.message, isError: !res.ok, autoDismissSec: res.ok ? 4.0 : nil)
+                self.refreshEnvironment()
+            }
+        }
+    }
+
+    func copyRegisterCommand(for agent: AgentKind) {
+        let cmd: String
+        switch agent {
+        case .claude:
+            cmd = ["claude", "mcp", "add", "--transport", "http", "-s", "user", "gemini-app", endpointURL].joined(separator: " ")
+        case .kiro:
+            cmd = ["kiro-cli", "mcp", "add", "--name", "gemini-app", "--url", endpointURL, "--scope", "global"].joined(separator: " ")
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+        justCopiedEndpoint = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+            self?.justCopiedEndpoint = false
+        }
+    }
+
+    func readResultText(for task: DockTaskRecord) -> String {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: task.resultPath)),
+           let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            return text
+        }
+        if let preview = task.resultPreview, !preview.isEmpty {
+            return preview
+        }
+        return "（尚未生成 result.md）"
+    }
+
+    func readBriefText(for task: DockTaskRecord) -> String {
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: task.briefPath)),
+           let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            return text
+        }
+        return "（任务书文件不存在）"
+    }
+
+    /// 列表卡片用的一行摘要：取任务书第一行，过长时截断。
+    static func briefSummary(_ text: String, limit: Int = 60) -> String {
+        let firstLine = text.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        return firstLine.count > limit ? String(firstLine.prefix(limit)) + "…" : firstLine
+    }
+}
+
+// MARK: - Claude Dock View
+
+struct DockTaskRowCard: View {
+    let task: DockTaskRecord
+    let briefSummary: String
+    let isSelected: Bool
+    let isHovered: Bool
+    let formattedDate: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var tint: Color {
+        switch task.status {
+        case "done": return .green
+        case "running": return .blue
+        case "stopped": return .orange
+        default: return .red
+        }
+    }
+
+    private var statusLabel: String {
+        switch task.status {
+        case "done": return "已完成"
+        case "running": return "进行中"
+        case "timeout": return "超时"
+        case "stopped": return "已停止"
+        default: return "失败"
+        }
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle().fill(tint).frame(width: 6, height: 6)
+                Text(statusLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(tint)
+                if task.isFollowup {
+                    Text("追问")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text(formattedDate)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            Text(task.taskID)
+                .font(.callout.monospaced())
+                .lineLimit(1)
+            if !briefSummary.isEmpty {
+                Text(briefSummary)
+                    .font(.caption)
+                    .foregroundStyle(.primary.opacity(0.85))
+                    .lineLimit(2)
+            }
+            HStack(spacing: 6) {
+                Image(systemName: "folder")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(URL(fileURLWithPath: task.dir).lastPathComponent)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                if let code = task.exitCode {
+                    Text("exit \(code)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            shape.fill(
+                isSelected
+                    ? Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.085)
+                    : (isHovered ? Color.primary.opacity(0.05) : Color.primary.opacity(0.02))
+            )
+        )
+        .overlay(
+            shape.strokeBorder(
+                isSelected
+                    ? Color.primary.opacity(colorScheme == .dark ? 0.24 : 0.16)
+                    : Color.white.opacity(isHovered ? 0.24 : 0.12),
+                lineWidth: isSelected ? 0.9 : 0.65
+            )
+        )
+        .contentShape(shape)
+    }
+}
+
+struct ClaudeDockWorkspaceView: View {
+    @ObservedObject var dock: ClaudeDockController
+    @Environment(\.colorScheme) private var colorScheme
+
+    private static let dateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f
+    }()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Environment & Pool Control Strip
+            HStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    StatusPill(
+                        text: dock.isAccessibilityTrusted ? "辅助功能已授权" : "缺少辅助功能权限",
+                        tint: dock.isAccessibilityTrusted ? .green : .orange,
+                        coloredText: !dock.isAccessibilityTrusted
+                    )
+                    if !dock.isAccessibilityTrusted {
+                        Button("打开系统设置") {
+                            dock.openAccessibilitySettings()
+                        }
+                        .liquidGlassButton()
+                        .controlSize(.small)
+                    }
+                    StatusPill(
+                        text: dock.isGeminiRunning ? "Gemini.app 运行中" : (dock.isGeminiInstalled ? "Gemini.app 未启动" : "未安装 Gemini.app"),
+                        tint: dock.isGeminiRunning ? .green : (dock.isGeminiInstalled ? .secondary : .red)
+                    )
+                }
+
+                Spacer()
+
+                if !dock.connectedFolders.isEmpty {
+                    Picker("挂载目录", selection: $dock.selectedFolder) {
+                        ForEach(dock.connectedFolders, id: \.self) { folder in
+                            let count = dock.poolSlots[folder] ?? 0
+                            Text("\(URL(fileURLWithPath: folder).lastPathComponent)（\(count) 槽位）")
+                                .tag(folder)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 210)
+                }
+
+                GlassActionGroup(spacing: 8) {
+                    Button {
+                        dock.preparePool(count: 2)
+                    } label: {
+                        Label(dock.isPreparingPool ? "建槽中…" : "预建 2 槽位", systemImage: "rectangle.stack.badge.plus")
+                            .font(.caption.weight(.medium))
+                    }
+                    .liquidGlassButton(prominent: (dock.poolSlots[dock.selectedFolder] ?? 0) == 0 && !dock.connectedFolders.isEmpty)
+                    .disabled(dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
+
+                    Menu {
+                        Button("Claude Code") {
+                            dock.copyRegisterCommand(for: .claude)
+                        }
+                        Button("Kiro CLI") {
+                            dock.copyRegisterCommand(for: .kiro)
+                        }
+                    } label: {
+                        Label(dock.justCopiedEndpoint ? "已复制接入命令" : "复制接入命令", systemImage: dock.justCopiedEndpoint ? "checkmark" : "terminal")
+                            .font(.caption.weight(.medium))
+                    }
+                    .liquidGlassButton()
+                    .help("复制 Agent 的 MCP 接入命令（端口 18767）")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .liquidGlassPanel(cornerRadius: 16)
+
+            if !dock.bannerMessage.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: dock.bannerIsError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .foregroundStyle(dock.bannerIsError ? .orange : .blue)
+                    Text(dock.bannerMessage)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Spacer()
+                    if !dock.isPreparingPool {
+                        Button {
+                            dock.clearBanner()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("关闭提示")
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .liquidGlassCapsule(tint: (dock.bannerIsError ? Color.orange : Color.blue).opacity(0.18))
+            }
+
+            // Split Workspace: Tasks + Result Preview
+            HStack(spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("派活任务(\(dock.tasks.count))", systemImage: "paperplane.circle")
+                            .font(.headline.monospacedDigit())
+                        Spacer()
+                        Button {
+                            dock.refreshEnvironment()
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.plain)
+                        .help("刷新状态")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.top, 14)
+
+                    if dock.tasks.isEmpty {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            Image(systemName: "paperplane")
+                                .font(.system(size: 28))
+                                .foregroundStyle(.secondary.opacity(0.75))
+                            Text("尚无派活记录")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Text("端口 18767 仅暴露 dispatch / followup / status")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 12)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        ScrollView {
+                            LazyVStack(spacing: 8) {
+                                ForEach(dock.tasks) { task in
+                                    DockTaskRowCard(
+                                        task: task,
+                                        briefSummary: ClaudeDockController.briefSummary(dock.readBriefText(for: task)),
+                                        isSelected: dock.selectedTaskID == task.taskID,
+                                        isHovered: dock.hoveredTaskID == task.taskID,
+                                        formattedDate: Self.dateFormatter.string(from: Date(timeIntervalSince1970: task.startedAt))
+                                    )
+                                    .onHover { hovering in
+                                        dock.hoveredTaskID = hovering ? task.taskID : (dock.hoveredTaskID == task.taskID ? nil : dock.hoveredTaskID)
+                                    }
+                                    .onTapGesture {
+                                        dock.selectedTaskID = task.taskID
+                                    }
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.bottom, 12)
+                        }
+                    }
+                }
+                .frame(width: 300)
+                .frame(maxHeight: .infinity)
+                .liquidGlassPanel(cornerRadius: 20)
+
+                // Right Detail Panel
+                VStack(alignment: .leading, spacing: 12) {
+                    if let task = dock.selectedTask {
+                        HStack(alignment: .center, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 8) {
+                                    Text(task.taskID)
+                                        .font(.headline.monospaced())
+                                    StatusPill(
+                                        text: task.status == "done" ? "已完成" : (task.status == "running" ? "进行中" : task.status),
+                                        tint: task.status == "done" ? .green : (task.status == "running" ? .blue : .orange),
+                                        coloredText: true
+                                    )
+                                }
+                                Text(task.message)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer()
+                            if task.status == "running" {
+                                Button {
+                                    dock.stopTask(task)
+                                } label: {
+                                    Label("停止任务", systemImage: "stop.circle.fill")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.red)
+                                }
+                                .liquidGlassButton()
+                            }
+                        }
+
+                        HStack(spacing: 8) {
+                            MetadataChip(icon: "folder", label: URL(fileURLWithPath: task.dir).lastPathComponent)
+                            if !task.convID.isEmpty {
+                                MetadataChip(icon: "bubble.left.and.bubble.right", label: String(task.convID.suffix(12)))
+                            }
+                            if task.autoContinueTotal > 0 {
+                                MetadataChip(icon: "arrow.triangle.2.circlepath", label: "自动续跑 \(task.autoContinueTotal) 次")
+                            }
+                            Spacer()
+                        }
+
+                        ScrollView(.vertical) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("任务书")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(dock.readBriefText(for: task))
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                                Divider()
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("执行结果")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Text(dock.readResultText(for: task))
+                                        .font(.system(size: 12, design: .monospaced))
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                }
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.42))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(.white.opacity(colorScheme == .dark ? 0.14 : 0.45), lineWidth: 0.75)
+                        )
+                    } else {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .font(.system(size: 32))
+                                .foregroundStyle(.secondary.opacity(0.7))
+                            Text("等待 Claude 派发任务")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                            Text("首次使用请在上方为目标父目录点击「预建 2 槽位」，随后点击「复制接入命令」注册到 Claude Code")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 380)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .padding(16)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .liquidGlassPanel(cornerRadius: 20)
+            }
+        }
+    }
+}

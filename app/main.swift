@@ -2,37 +2,11 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-struct PendingCommand: Codable {
-    static let highRiskCommands: Set<String> = [
-        "rm", "rmdir", "shred", "sudo", "su", "dd", "diskutil", "mkfs", "shutdown", "reboot",
-    ]
-
-    let job_id: String
-    let command: String
-    let args: [String]
-    let cwd: String
-    let executable: String?
-    let can_always_allow: Bool?
-
-    var fullCommand: String { ([command] + args).joined(separator: " ") }
-    var program: String { executable ?? URL(fileURLWithPath: command).lastPathComponent }
-    var programName: String { URL(fileURLWithPath: program).lastPathComponent }
-    var canAlwaysAllow: Bool { can_always_allow ?? true }
-    var isHighRisk: Bool { can_always_allow == false || Self.highRiskCommands.contains(programName) }
-}
-
-struct ServiceConfig: Codable {
-    let pid: Int32
-    let roots: [String]
-    let token: String
-    let url: String
-}
+typealias PendingCommand = PendingCommandRequest
 
 struct CommandLog: Identifiable {
-    private static let highRiskCommands = PendingCommand.highRiskCommands
-    private static let searchPaths = [
-        "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
-    ]
+    private static let highRiskCommands = PendingCommandRequest.highRiskCommands
+    private static let searchPaths = CommandRunner.searchPaths
 
     let id: String
     let date: Date
@@ -133,10 +107,28 @@ struct CommandLog: Identifiable {
     }
 }
 
+enum ConnectionStatus {
+    case never, connected, disconnected
+
+    var label: String {
+        switch self {
+        case .never: return "Gemini 尚未连接"
+        case .connected: return "Gemini 已连接"
+        case .disconnected: return "Gemini 连接已断开，新开会话可恢复"
+        }
+    }
+}
+
+enum AppWorkspaceTab: String, CaseIterable, Identifiable {
+    case command = "本机命令"
+    case dock = "Agent 派活"
+    var id: String { rawValue }
+}
+
 @MainActor
 final class DockController: ObservableObject {
     @Published var roots: [String] = []
-    @Published var status = "正在检查本机服务…"
+    @Published var status = "本机服务已停止"
     @Published var isRunning = false
     @Published var isStarting = false
     @Published var pending: PendingCommand?
@@ -147,12 +139,13 @@ final class DockController: ObservableObject {
     @Published var isSearchExpanded = false
     @Published var searchQuery = ""
     @Published var logWarning = ""
-    private var process: Process?
+    @Published var connectionStatus = ConnectionStatus.never
+    @Published var activeTab: AppWorkspaceTab = .command
+    @Published var showCopyToast = false
+
+    private var commandService: CommandMCPService?
     private var timer: Timer?
-    private var config: ServiceConfig?
-    private let base = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".local/share/gemini-helper", isDirectory: true)
-    private let servicePath = "/Users/dengpeng/Documents/Coding/gemini_helper/tools/local_command_mcp.py"
+    private let base = PrivateStorage.defaultStateDir
 
     var autoStartService: Bool {
         get { UserDefaults.standard.bool(forKey: "autoStartService") }
@@ -184,10 +177,12 @@ final class DockController: ObservableObject {
     func clearSearch() {
         searchQuery = ""
     }
+
     var canRevokeSelected: Bool {
         guard let selected else { return false }
         return canRevokePermission(for: selected)
     }
+
     var canGrantSelected: Bool {
         guard let selected else { return false }
         return canGrantPermission(for: selected)
@@ -207,42 +202,25 @@ final class DockController: ObservableObject {
     }
 
     init() {
-        roots = [UserDefaults.standard.string(forKey: "authorizedRoot") ?? "/Users/dengpeng/Documents/Coding"]
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        let defaultRoot = UserDefaults.standard.string(forKey: "authorizedRoot")
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Coding").path
+        roots = [defaultRoot]
+        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }
         refresh()
     }
 
     func refresh() {
-        if let data = try? Data(contentsOf: base.appendingPathComponent("server.json")),
-           let value = try? JSONDecoder().decode(ServiceConfig.self, from: data), kill(value.pid, 0) == 0 {
-            config = value
-            isRunning = true
+        isRunning = commandService?.isRunning == true
+        if isRunning {
             isStarting = false
-            roots = value.roots
-            status = "本机服务运行中"
-        } else {
-            isRunning = process?.isRunning == true
-            isStarting = isRunning
-            if !isRunning { config = nil }
-            status = isRunning ? "本机服务启动中" : "本机服务已停止"
+            status = "本机服务运行中 (:\(commandService?.boundPort ?? 18766))"
+        } else if !isStarting {
+            status = "本机服务已停止"
         }
-        refreshPending()
         refreshLogs()
-    }
-
-    private func refreshPending() {
-        let path = base.appendingPathComponent("pending-command.json")
-        guard let data = try? Data(contentsOf: path) else { pending = nil; return }
-        pending = try? JSONDecoder().decode(PendingCommand.self, from: data)
-    }
-
-    private func writePrivateJSON(_ data: Data, to path: URL) throws {
-        let temp = path.deletingLastPathComponent().appendingPathComponent(".\(path.lastPathComponent).\(UUID().uuidString).tmp")
-        try data.write(to: temp, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp.path)
-        _ = try FileManager.default.replaceItemAt(path, withItemAt: temp)
+        refreshConnection()
     }
 
     private func refreshLogs() {
@@ -267,6 +245,23 @@ final class DockController: ObservableObject {
         }
     }
 
+    private func refreshConnection() {
+        let path = base.appendingPathComponent("mcp.log")
+        guard let content = try? String(contentsOf: path, encoding: .utf8) else {
+            connectionStatus = .never
+            return
+        }
+        var latest: ConnectionStatus?
+        for line in content.split(separator: "\n", omittingEmptySubsequences: true).suffix(200) where line.contains("[bridge]") {
+            if line.contains("桥接进程启动") {
+                latest = .connected
+            } else if line.contains("桥接已断开") || line.contains("ERROR 转发失败") {
+                latest = .disconnected
+            }
+        }
+        connectionStatus = latest ?? .never
+    }
+
     private func permission(cwd: String, executable: String) -> Bool {
         guard let data = try? Data(contentsOf: base.appendingPathComponent("permissions.json")),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -279,20 +274,17 @@ final class DockController: ObservableObject {
         let path = base.appendingPathComponent("permissions.json")
         let lockPath = base.appendingPathComponent("permissions.lock")
         do {
-            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-            let lock = open(lockPath.path, O_CREAT | O_RDWR, 0o600)
-            guard lock >= 0 else { throw POSIXError(.EACCES) }
-            defer { close(lock) }
-            flock(lock, LOCK_EX)
-            defer { flock(lock, LOCK_UN) }
-            var object = (try? Data(contentsOf: path))
-                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
-            var rules = object["always_allow"] as? [String: [String: Bool]] ?? [:]
-            var dirRules = rules[cwd] ?? [:]
-            dirRules[executable] = true
-            rules[cwd] = dirRules
-            object["always_allow"] = rules
-            try writePrivateJSON(JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), to: path)
+            try PrivateStorage.withFileLock(lockPath, shared: false) {
+                var object = (try? Data(contentsOf: path))
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+                var rules = object["always_allow"] as? [String: [String: Bool]] ?? [:]
+                var dirRules = rules[cwd] ?? [:]
+                dirRules[executable] = true
+                rules[cwd] = dirRules
+                object["always_allow"] = rules
+                let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+                try PrivateStorage.writePrivateData(data, to: path)
+            }
             objectWillChange.send()
         } catch {
             status = "追加永久授权失败：\(error.localizedDescription)"
@@ -304,17 +296,15 @@ final class DockController: ObservableObject {
         let path = base.appendingPathComponent("permissions.json")
         let lockPath = base.appendingPathComponent("permissions.lock")
         do {
-            let lock = open(lockPath.path, O_CREAT | O_RDWR, 0o600)
-            guard lock >= 0 else { throw POSIXError(.EACCES) }
-            defer { close(lock) }
-            flock(lock, LOCK_EX)
-            defer { flock(lock, LOCK_UN) }
-            guard let data = try? Data(contentsOf: path),
-                  var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  var rules = object["always_allow"] as? [String: [String: Bool]] else { return }
-            rules[cwd]?.removeValue(forKey: executable)
-            object["always_allow"] = rules
-            try writePrivateJSON(JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), to: path)
+            try PrivateStorage.withFileLock(lockPath, shared: false) {
+                guard let data = try? Data(contentsOf: path),
+                      var object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      var rules = object["always_allow"] as? [String: [String: Bool]] else { return }
+                rules[cwd]?.removeValue(forKey: executable)
+                object["always_allow"] = rules
+                let encoded = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+                try PrivateStorage.writePrivateData(encoded, to: path)
+            }
             objectWillChange.send()
         } catch {
             status = "撤销授权失败：\(error.localizedDescription)"
@@ -332,69 +322,58 @@ final class DockController: ObservableObject {
     }
 
     func decide(_ action: String, pending: PendingCommand) -> Bool {
-        let path = base.appendingPathComponent("command-decision.json")
-        do {
-            let data = try JSONEncoder().encode(["job_id": pending.job_id, "action": action])
-            try writePrivateJSON(data, to: path)
+        guard let service = commandService else {
             self.pending = nil
-            return true
-        } catch {
-            status = "提交审批失败：\(error.localizedDescription)"
             return false
         }
+        let ok = service.runner.submitDecision(jobID: pending.job_id, action: action)
+        if ok {
+            self.pending = nil
+        }
+        return ok
     }
 
     func start() {
         guard !isRunning, !isStarting else { return }
+        isStarting = true
+        status = "正在启动本机服务…"
         do {
-            try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
-            let task = Process()
-            task.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            task.arguments = [servicePath] + roots.flatMap { ["--root", $0] } + ["--http", "18766"]
-            task.currentDirectoryURL = URL(fileURLWithPath: roots[0])
-            task.standardOutput = FileHandle.nullDevice
-            task.standardError = FileHandle.nullDevice
-            try task.run()
-            process = task
-            isStarting = true
-            status = "正在启动本机服务…"
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.refresh() }
+            let service = try CommandMCPService(roots: roots, port: 18766, stateDir: base)
+            service.runner.onPendingChanged = { [weak self] req in
+                Task { @MainActor in
+                    self?.pending = req
+                }
+            }
+            service.runner.onLogUpdated = { [weak self] in
+                Task { @MainActor in
+                    self?.refreshLogs()
+                }
+            }
+            try service.start()
+            commandService = service
+            isRunning = true
+            isStarting = false
+            status = "本机服务运行中 (:\(service.boundPort))"
         } catch {
+            commandService = nil
+            isRunning = false
+            isStarting = false
             status = "启动失败：\(error.localizedDescription)"
         }
     }
 
     func stop() {
-        if let pid = config?.pid, kill(pid, 0) == 0 { kill(pid, SIGTERM) }
-        process?.terminate()
-        process = nil
-        config = nil
+        commandService?.stop()
+        commandService = nil
+        pending = nil
         isRunning = false
         isStarting = false
         status = "本机服务已停止"
     }
 
     func restart() {
-        guard !isStarting else { return }
-        let oldPID = config?.pid
         stop()
-        isStarting = true
-        status = "正在停止旧服务…"
-        DispatchQueue.global(qos: .userInitiated).async {
-            var waited = 0.0
-            while let pid = oldPID, kill(pid, 0) == 0, waited < 5 {
-                usleep(100_000)
-                waited += 0.1
-            }
-            DispatchQueue.main.async {
-                self.isStarting = false
-                if let pid = oldPID, kill(pid, 0) == 0 {
-                    self.status = "旧服务尚未退出，请稍后启动"
-                    return
-                }
-                self.start()
-            }
-        }
+        start()
     }
 
     func copy(_ record: CommandLog) {
@@ -425,12 +404,9 @@ enum MenuBarIconFactory {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { _ in
             let strokeColor = NSColor.labelColor
-
-            // Rounded-square terminal badge (shifted slightly down-left to give the Gemini star room)
             let badgeRect = NSRect(x: 1.6, y: 1.8, width: 12.8, height: 12.2)
             let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 3.2, yRadius: 3.2)
 
-            // Four-point Gemini sparkle nested at top-right corner of the badge
             let sparkleCenter = NSPoint(x: 14.0, y: 13.7)
             let sparkleOuter: CGFloat = state == .pending ? 3.4 : 3.25
             let sparkleInner: CGFloat = sparkleOuter * 0.30
@@ -441,13 +417,11 @@ enum MenuBarIconFactory {
                 strokeColor.setFill()
                 badgePath.fill()
 
-                // Cut out a crisp halo around the sparkle so it separates cleanly from the filled badge
                 let haloPath = Self.sparklePath(center: sparkleCenter, outer: sparkleOuter + 1.35, inner: sparkleInner + 0.55)
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current?.compositingOperation = .clear
                 haloPath.fill()
 
-                // Knock out crisp `>_` prompt inside the filled badge
                 let prompt = Self.promptPath(in: badgeRect)
                 prompt.lineWidth = 1.45
                 prompt.lineCapStyle = .round
@@ -455,12 +429,10 @@ enum MenuBarIconFactory {
                 prompt.stroke()
                 NSGraphicsContext.restoreGraphicsState()
 
-                // Draw crisp solid sparkle
                 strokeColor.setFill()
                 sparklePath.fill()
 
             case .stopped:
-                // Outline-only frame + hollow outlined sparkle for clear visual contrast with running state
                 badgePath.lineWidth = 1.35
                 strokeColor.setStroke()
                 badgePath.stroke()
@@ -504,7 +476,6 @@ enum MenuBarIconFactory {
                 prompt.stroke()
                 NSGraphicsContext.restoreGraphicsState()
 
-                // Prominent circular attention badge with knocked-out 4-point star
                 let dotRect = NSRect(x: sparkleCenter.x - 3.2, y: sparkleCenter.y - 3.2, width: 6.4, height: 6.4)
                 strokeColor.setFill()
                 NSBezierPath(ovalIn: dotRect).fill()
@@ -524,11 +495,9 @@ enum MenuBarIconFactory {
 
     private static func promptPath(in rect: NSRect) -> NSBezierPath {
         let path = NSBezierPath()
-        // Chevron `>`
         path.move(to: NSPoint(x: rect.minX + 3.0, y: rect.midY + 2.1))
         path.line(to: NSPoint(x: rect.minX + 5.6, y: rect.midY))
         path.line(to: NSPoint(x: rect.minX + 3.0, y: rect.midY - 2.1))
-        // Underscore `_`
         path.move(to: NSPoint(x: rect.minX + 7.2, y: rect.midY - 2.0))
         path.line(to: NSPoint(x: rect.minX + 10.3, y: rect.midY - 2.0))
         return path
@@ -771,6 +740,7 @@ struct StatusPill: View {
     let text: String
     let tint: Color
     var coloredText: Bool = false
+    var icon: String? = nil
 
     var body: some View {
         HStack(spacing: 6) {
@@ -780,6 +750,11 @@ struct StatusPill: View {
             Text(text)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(coloredText ? tint : .primary.opacity(0.86))
+            if let icon {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4.5)
@@ -885,6 +860,8 @@ struct RecordRowCard: View {
 
 struct RootView: View {
     @ObservedObject var controller: DockController
+    @ObservedObject var claudeDock: ClaudeDockController
+    let onOpenMCPLogs: () -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     private static let dateFormatter: DateFormatter = {
@@ -893,10 +870,18 @@ struct RootView: View {
         return formatter
     }()
 
-    private var serviceTint: Color {
-        if controller.isRunning { return .green }
-        if controller.isStarting { return .orange }
-        return .secondary
+    private var activeChannelRunning: Bool {
+        controller.activeTab == .command ? controller.isRunning : claudeDock.isRunning
+    }
+
+    private var activeChannelTint: Color {
+        if controller.activeTab == .command {
+            if controller.isRunning { return .green }
+            if controller.isStarting { return .orange }
+            return .secondary
+        } else {
+            return claudeDock.isRunning ? .green : .secondary
+        }
     }
 
     var body: some View {
@@ -904,331 +889,116 @@ struct RootView: View {
             LiquidGlassBackdropLayer()
 
             VStack(alignment: .leading, spacing: 14) {
-                // Top Liquid Glass Header Bar (spaced cleanly below transparent traffic lights)
+                // Top Liquid Glass Header Bar
                 HStack(spacing: 12) {
-                    GeminiAppEmblem(size: 36, isRunning: controller.isRunning)
+                    GeminiAppEmblem(size: 36, isRunning: controller.isRunning || claudeDock.isRunning)
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(spacing: 8) {
                             Text("Gemini Helper")
                                 .font(.title3.weight(.semibold))
-                            StatusPill(
-                                text: controller.status,
-                                tint: serviceTint
-                            )
+                            Button {
+                                if controller.activeTab == .command {
+                                    let command = "\"/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelperBridge\""
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(command, forType: .string)
+                                    controller.showCopyToast = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                        controller.showCopyToast = false
+                                    }
+                                }
+                            } label: {
+                                StatusPill(
+                                    text: controller.activeTab == .command ? controller.status : claudeDock.statusText,
+                                    tint: activeChannelTint,
+                                    icon: controller.activeTab == .command ? "doc.on.doc" : nil
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .help(controller.activeTab == .command ? "点击复制 Gemini 本地 MCP 连接器命令" : "")
                         }
-                        Text("本机命令审批与 MCP 服务管理")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill((controller.activeTab == .command ? controller.connectionStatus == .connected : claudeDock.isRunning) ? Color.green : Color.secondary)
+                                .frame(width: 6, height: 6)
+                            Text(controller.activeTab == .command ? controller.connectionStatus.label : claudeDock.endpointURL)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
 
                     Spacer()
 
+                    Picker("工作区", selection: $controller.activeTab) {
+                        ForEach(AppWorkspaceTab.allCases) { tab in
+                            Text(tab.rawValue).tag(tab)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+
                     GlassActionGroup(spacing: 8) {
                         Button {
-                            controller.start()
+                            if controller.activeTab == .command {
+                                controller.start()
+                            } else {
+                                claudeDock.start()
+                            }
                         } label: {
                             Label("启动", systemImage: "play.fill")
                                 .font(.callout.weight(.medium))
                         }
-                        .liquidGlassButton(prominent: !controller.isRunning && !controller.isStarting)
-                        .disabled(controller.isRunning || controller.isStarting)
+                        .liquidGlassButton(prominent: !activeChannelRunning)
+                        .disabled(controller.activeTab == .command ? (controller.isRunning || controller.isStarting) : claudeDock.isRunning)
 
                         Button {
-                            controller.stop()
+                            if controller.activeTab == .command {
+                                controller.stop()
+                            } else {
+                                claudeDock.stop()
+                            }
                         } label: {
                             Label("停止", systemImage: "stop.fill")
                                 .font(.callout.weight(.medium))
                         }
                         .liquidGlassButton()
-                        .disabled(!controller.isRunning && !controller.isStarting)
+                        .disabled(controller.activeTab == .command ? (!controller.isRunning && !controller.isStarting) : !claudeDock.isRunning)
 
                         Button {
-                            controller.restart()
+                            onOpenMCPLogs()
                         } label: {
-                            Label("重启", systemImage: "arrow.clockwise")
+                            Label("日志", systemImage: "doc.plaintext")
                                 .font(.callout.weight(.medium))
                         }
                         .liquidGlassButton()
-                        .disabled(controller.isStarting)
+                        .help("查看双向通道实时日志")
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .liquidGlassPanel(cornerRadius: 20)
 
-                // Split Glass Workspace
-                HStack(spacing: 14) {
-                    // Left: Invocation History Panel
-                    VStack(alignment: .leading, spacing: 10) {
-                        ZStack(alignment: .trailing) {
-                            HStack(spacing: 8) {
-                                Label("调用记录(\(controller.filteredRecords.count)条)", systemImage: "clock.arrow.circlepath")
-                                    .font(.headline.monospacedDigit())
-                                    .lineLimit(1)
-                                Spacer()
-                            }
-                            .opacity(controller.isSearchExpanded ? 0 : 1)
-                            .allowsHitTesting(!controller.isSearchExpanded)
-
-                            if controller.isSearchExpanded {
-                                HStack(spacing: 6) {
-                                    Image(systemName: "magnifyingglass")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    AutoFocusSearchField(
-                                        placeholder: "搜索命令、目录或状态…",
-                                        text: $controller.searchQuery
-                                    ) {
-                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                            controller.toggleSearch()
-                                        }
-                                    }
-                                    Button {
-                                        withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                            controller.toggleSearch()
-                                        }
-                                    } label: {
-                                        Image(systemName: "xmark")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.secondary)
-                                            .frame(width: 18, height: 18)
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("关闭搜索")
-                                }
-                                .padding(.horizontal, 10)
-                                .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
-                                .liquidGlassCapsule()
-                                .transition(.asymmetric(
-                                    insertion: .scale(scale: 0.2, anchor: .trailing).combined(with: .opacity),
-                                    removal: .scale(scale: 0.2, anchor: .trailing).combined(with: .opacity)
-                                ))
-                            } else {
-                                Button {
-                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
-                                        controller.toggleSearch()
-                                    }
-                                } label: {
-                                    Image(systemName: "magnifyingglass")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.primary.opacity(0.85))
-                                        .frame(width: 28, height: 28)
-                                        .contentShape(Circle())
-                                        .liquidGlassCapsule(interactive: true)
-                                }
-                                .buttonStyle(.plain)
-                                .help("搜索调用记录")
-                                .transition(.opacity)
-                            }
-                        }
-                        .frame(height: 28)
-                        .padding(.horizontal, 14)
-                        .padding(.top, 14)
-
-                        if controller.records.isEmpty {
-                            VStack(spacing: 10) {
-                                Spacer()
-                                Image(systemName: "sparkles.rectangle.stack")
-                                    .font(.system(size: 28))
-                                    .foregroundStyle(.secondary.opacity(0.75))
-                                Text("尚无调用记录")
-                                    .font(.callout.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity)
-                        } else if controller.filteredRecords.isEmpty {
-                            VStack(spacing: 10) {
-                                Spacer()
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 26))
-                                    .foregroundStyle(.secondary.opacity(0.75))
-                                Text("没有匹配的命令")
-                                    .font(.callout.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                                Button("清除搜索") {
-                                    controller.clearSearch()
-                                }
-                                .liquidGlassButton()
-                                .controlSize(.small)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity)
-                        } else {
-                            ScrollView {
-                                LazyVStack(spacing: 8) {
-                                    ForEach(controller.filteredRecords) { record in
-                                        RecordRowCard(
-                                            record: record,
-                                            isSelected: controller.selectedID == record.id,
-                                            isHovered: controller.hoveredID == record.id,
-                                            isPermanentlyAllowed: controller.isPermanentlyAllowed(record),
-                                            formattedDate: Self.dateFormatter.string(from: record.date)
-                                        )
-                                        .onHover { hovering in
-                                            withAnimation(.easeOut(duration: 0.14)) {
-                                                controller.hoveredID = hovering ? record.id : (controller.hoveredID == record.id ? nil : controller.hoveredID)
-                                            }
-                                        }
-                                        .onTapGesture {
-                                            withAnimation(.easeOut(duration: 0.15)) {
-                                                controller.selectedID = record.id
-                                            }
-                                        }
-                                        .contextMenu {
-                                            if controller.canGrantPermission(for: record) {
-                                                Button("永久授权此目录下的 \(record.program)") {
-                                                    controller.grantPermission(for: record)
-                                                }
-                                            }
-                                            if controller.canRevokePermission(for: record) {
-                                                Button("撤销此目录下的 \(record.program) 永久授权", role: .destructive) {
-                                                    controller.revokePermission(for: record)
-                                                }
-                                            }
-                                            Divider()
-                                            Button("复制详细 JSON") {
-                                                controller.copy(record)
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.bottom, 12)
-                            }
-                        }
-                    }
-                    .frame(width: 300)
-                    .frame(maxHeight: .infinity)
-                    .liquidGlassPanel(cornerRadius: 20)
-
-                    // Right: Detailed Log Panel
-                    VStack(alignment: .leading, spacing: 12) {
-                        if let record = controller.selected {
-                            HStack(alignment: .center, spacing: 10) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 8) {
-                                        Text("详细日志")
-                                            .font(.headline)
-                                        StatusPill(text: record.status, tint: record.statusTint, coloredText: true)
-                                    }
-                                    Text(Self.dateFormatter.string(from: record.date))
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                Spacer()
-
-                                GlassActionGroup(spacing: 8) {
-                                    if controller.canRevokeSelected {
-                                        Button {
-                                            controller.revokeSelectedPermission()
-                                        } label: {
-                                            Label("撤销 \(record.program) 的永久授权", systemImage: "hand.raised.slash")
-                                                .font(.caption.weight(.medium))
-                                                .foregroundStyle(.red)
-                                        }
-                                        .liquidGlassButton()
-                                    } else if controller.canGrantSelected {
-                                        Button {
-                                            controller.grantSelectedPermission()
-                                        } label: {
-                                            Label("永久授权 \(record.program)", systemImage: "checkmark.shield")
-                                                .font(.caption.weight(.medium))
-                                        }
-                                        .liquidGlassButton()
-                                    }
-
-                                    Button {
-                                        controller.copySelected()
-                                    } label: {
-                                        Label(controller.justCopied ? "已复制" : "复制 JSON", systemImage: controller.justCopied ? "checkmark" : "doc.on.doc")
-                                            .font(.caption.weight(.medium))
-                                    }
-                                    .liquidGlassButton()
-                                }
-                            }
-
-                            // Directory bar
-                            HStack(spacing: 7) {
-                                Image(systemName: "folder.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Text(record.cwd)
-                                    .font(.caption.monospaced())
-                                    .textSelection(.enabled)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.16), lineWidth: 0.6)
-                            )
-
-                            // Metadata chips
-                            HStack(spacing: 8) {
-                                MetadataChip(icon: "checkmark.shield", label: "审批：\(record.approvalText)")
-                                if let exitCode = record.exitCode {
-                                    MetadataChip(
-                                        icon: "number",
-                                        label: "退出码：\(exitCode)",
-                                        tint: exitCode == 0 ? .secondary : .red
-                                    )
-                                }
-                                if let duration = record.durationMS {
-                                    MetadataChip(icon: "timer", label: "耗时：\(duration) ms", tint: .secondary)
-                                }
-                                Spacer()
-                            }
-
-                            // Recessed Glass Code Well
-                            ScrollView([.vertical, .horizontal]) {
-                                Text(record.detail)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(12)
-                            }
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(
-                                        colorScheme == .dark
-                                            ? Color.black.opacity(0.32)
-                                            : Color.white.opacity(0.42)
-                                    )
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .strokeBorder(.white.opacity(colorScheme == .dark ? 0.14 : 0.45), lineWidth: 0.75)
-                            )
-                        } else {
-                            VStack(spacing: 10) {
-                                Spacer()
-                                Image(systemName: "doc.text.magnifyingglass")
-                                    .font(.system(size: 32))
-                                    .foregroundStyle(.secondary.opacity(0.7))
-                                Text("尚无调用记录")
-                                    .font(.headline)
-                                    .foregroundStyle(.secondary)
-                                Text("当 Gemini 请求执行本机命令时，完整参数与输出会显示在这里")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                    }
-                    .padding(16)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .liquidGlassPanel(cornerRadius: 20)
+                if controller.activeTab == .command {
+                    commandWorkspace
+                } else {
+                    ClaudeDockWorkspaceView(dock: claudeDock)
                 }
 
-                if !controller.logWarning.isEmpty {
+                if controller.activeTab == .command && !controller.logWarning.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Text(controller.logWarning)
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .liquidGlassCapsule(tint: .orange.opacity(0.25))
+                }
+
+                if controller.activeTab == .command && !controller.logWarning.isEmpty {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
@@ -1245,7 +1015,290 @@ struct RootView: View {
             .padding(.horizontal, 18)
             .padding(.bottom, 18)
         }
-        .frame(minWidth: 780, minHeight: 460)
+        .frame(minWidth: 820, minHeight: 500)
+        .overlay(alignment: .bottom) {
+            if controller.showCopyToast {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text("MCP 接入命令已复制到剪贴板")
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule(tint: .green.opacity(0.3))
+                .shadow(radius: 8)
+                .padding(.bottom, 24)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: controller.showCopyToast)
+    }
+
+    private var commandWorkspace: some View {
+        HStack(spacing: 14) {
+            // Left: Invocation History Panel
+            VStack(alignment: .leading, spacing: 10) {
+                ZStack(alignment: .trailing) {
+                    HStack(spacing: 8) {
+                        Label("调用记录(\(controller.filteredRecords.count)条)", systemImage: "clock.arrow.circlepath")
+                            .font(.headline.monospacedDigit())
+                            .lineLimit(1)
+                        Spacer()
+                    }
+                    .opacity(controller.isSearchExpanded ? 0 : 1)
+                    .allowsHitTesting(!controller.isSearchExpanded)
+
+                    if controller.isSearchExpanded {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            AutoFocusSearchField(
+                                placeholder: "搜索命令、目录或状态…",
+                                text: $controller.searchQuery
+                            ) {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                    controller.toggleSearch()
+                                }
+                            }
+                            Button {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                    controller.toggleSearch()
+                                }
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 18, height: 18)
+                            }
+                            .buttonStyle(.plain)
+                            .help("关闭搜索")
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+                        .liquidGlassCapsule()
+                        .transition(.asymmetric(
+                            insertion: .scale(scale: 0.2, anchor: .trailing).combined(with: .opacity),
+                            removal: .scale(scale: 0.2, anchor: .trailing).combined(with: .opacity)
+                        ))
+                    } else {
+                        Button {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.86)) {
+                                controller.toggleSearch()
+                            }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.primary.opacity(0.85))
+                                .frame(width: 28, height: 28)
+                                .contentShape(Circle())
+                                .liquidGlassCapsule(interactive: true)
+                        }
+                        .buttonStyle(.plain)
+                        .help("搜索调用记录")
+                        .transition(.opacity)
+                    }
+                }
+                .frame(height: 28)
+                .padding(.horizontal, 14)
+                .padding(.top, 14)
+
+                if controller.records.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: "sparkles.rectangle.stack")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.secondary.opacity(0.75))
+                        Text("尚无调用记录")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                } else if controller.filteredRecords.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 26))
+                            .foregroundStyle(.secondary.opacity(0.75))
+                        Text("没有匹配的命令")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Button("清除搜索") {
+                            controller.clearSearch()
+                        }
+                        .liquidGlassButton()
+                        .controlSize(.small)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(controller.filteredRecords) { record in
+                                RecordRowCard(
+                                    record: record,
+                                    isSelected: controller.selectedID == record.id,
+                                    isHovered: controller.hoveredID == record.id,
+                                    isPermanentlyAllowed: controller.isPermanentlyAllowed(record),
+                                    formattedDate: Self.dateFormatter.string(from: record.date)
+                                )
+                                .onHover { hovering in
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        controller.hoveredID = hovering ? record.id : (controller.hoveredID == record.id ? nil : controller.hoveredID)
+                                    }
+                                }
+                                .onTapGesture {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        controller.selectedID = record.id
+                                    }
+                                }
+                                .contextMenu {
+                                    if controller.canGrantPermission(for: record) {
+                                        Button("永久授权此目录下的 \(record.program)") {
+                                            controller.grantPermission(for: record)
+                                        }
+                                    }
+                                    if controller.canRevokePermission(for: record) {
+                                        Button("撤销此目录下的 \(record.program) 永久授权", role: .destructive) {
+                                            controller.revokePermission(for: record)
+                                        }
+                                    }
+                                    Divider()
+                                    Button("复制详细 JSON") {
+                                        controller.copy(record)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 12)
+                    }
+                }
+            }
+            .frame(width: 300)
+            .frame(maxHeight: .infinity)
+            .liquidGlassPanel(cornerRadius: 20)
+
+            // Right: Detailed Log Panel
+            VStack(alignment: .leading, spacing: 12) {
+                if let record = controller.selected {
+                    HStack(alignment: .center, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 8) {
+                                Text("详细日志")
+                                    .font(.headline)
+                                StatusPill(text: record.status, tint: record.statusTint, coloredText: true)
+                            }
+                            Text(Self.dateFormatter.string(from: record.date))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Spacer()
+
+                        GlassActionGroup(spacing: 8) {
+                            if controller.canRevokeSelected {
+                                Button {
+                                    controller.revokeSelectedPermission()
+                                } label: {
+                                    Label("撤销 \(record.program) 的永久授权", systemImage: "hand.raised.slash")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.red)
+                                }
+                                .liquidGlassButton()
+                            } else if controller.canGrantSelected {
+                                Button {
+                                    controller.grantSelectedPermission()
+                                } label: {
+                                    Label("永久授权 \(record.program)", systemImage: "checkmark.shield")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .liquidGlassButton()
+                            }
+
+                            Button {
+                                controller.copySelected()
+                            } label: {
+                                Label(controller.justCopied ? "已复制" : "复制 JSON", systemImage: controller.justCopied ? "checkmark" : "doc.on.doc")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .liquidGlassButton()
+                        }
+                    }
+
+                    HStack(spacing: 7) {
+                        Image(systemName: "folder.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(record.cwd)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(.white.opacity(0.16), lineWidth: 0.6)
+                    )
+
+                    HStack(spacing: 8) {
+                        MetadataChip(icon: "checkmark.shield", label: "审批：\(record.approvalText)")
+                        if let exitCode = record.exitCode {
+                            MetadataChip(
+                                icon: "number",
+                                label: "退出码：\(exitCode)",
+                                tint: exitCode == 0 ? .secondary : .red
+                            )
+                        }
+                        if let duration = record.durationMS {
+                            MetadataChip(icon: "timer", label: "耗时：\(duration) ms", tint: .secondary)
+                        }
+                        Spacer()
+                    }
+
+                    ScrollView([.vertical, .horizontal]) {
+                        Text(record.detail)
+                            .font(.system(size: 12, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(12)
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(colorScheme == .dark ? Color.black.opacity(0.32) : Color.white.opacity(0.42))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(.white.opacity(colorScheme == .dark ? 0.14 : 0.45), lineWidth: 0.75)
+                    )
+                } else {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.secondary.opacity(0.7))
+                        Text("尚无调用记录")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                        Text("当 Gemini 请求执行本机命令时，完整参数与输出会显示在这里")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                        Spacer()
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .liquidGlassPanel(cornerRadius: 20)
+        }
     }
 }
 
@@ -1262,163 +1315,157 @@ struct ApprovalView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: pending.isHighRisk
-                                        ? [Color.red.opacity(0.92), Color.red.opacity(0.68)]
-                                        : (colorScheme == .dark
-                                            ? [Color(white: 0.34), Color(white: 0.20)]
-                                            : [Color(white: 0.26), Color(white: 0.14)]),
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: pending.isHighRisk
+                                    ? [Color.red.opacity(0.92), Color.red.opacity(0.68)]
+                                    : (colorScheme == .dark
+                                        ? [Color(white: 0.34), Color(white: 0.20)]
+                                        : [Color(white: 0.26), Color(white: 0.14)]),
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
                             )
-                            .frame(width: 40, height: 40)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(.white.opacity(0.35), lineWidth: 0.75)
-                            )
-                        Image(systemName: "exclamationmark.shield.fill")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text("Gemini 请求执行本机命令")
-                                .font(.title3.weight(.semibold))
-                            if pending.isHighRisk {
-                                StatusPill(text: "高危命令", tint: .red, coloredText: true)
-                            }
-                        }
-                        Text(pending.isHighRisk ? "高危操作仅支持逐次放行，请仔细核对命令与目录" : "请核对完整命令与执行目录后再放行")
-                            .font(.caption)
-                            .foregroundStyle(pending.isHighRisk ? .red.opacity(0.85) : .secondary)
-                    }
-                    Spacer()
+                        )
+                        .frame(width: 40, height: 40)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(.white.opacity(0.35), lineWidth: 0.75)
+                        )
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(.white)
                 }
 
-                // Command well
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("命令内容")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Group {
-                        if isLongCommand {
-                            ScrollView {
-                                Text(pending.fullCommand)
-                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                            .frame(height: 88)
-                        } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text("Gemini 请求执行本机命令")
+                            .font(.title3.weight(.semibold))
+                        if pending.isHighRisk {
+                            StatusPill(text: "高危命令", tint: .red, coloredText: true)
+                        }
+                    }
+                    Text(pending.isHighRisk ? "高危操作仅支持逐次放行，请仔细核对命令与目录" : "请核对完整命令与执行目录后再放行")
+                        .font(.caption)
+                        .foregroundStyle(pending.isHighRisk ? .red.opacity(0.85) : .secondary)
+                }
+                Spacer()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("命令内容")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Group {
+                    if isLongCommand {
+                        ScrollView {
                             Text(pending.fullCommand)
                                 .font(.system(size: 13, weight: .medium, design: .monospaced))
                                 .textSelection(.enabled)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(
-                                colorScheme == .dark
-                                    ? Color.black.opacity(0.36)
-                                    : Color.white.opacity(0.55)
-                            )
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(.white.opacity(colorScheme == .dark ? 0.16 : 0.55), lineWidth: 0.75)
-                    )
-                }
-
-                // Working directory
-                HStack(spacing: 8) {
-                    Image(systemName: "folder.fill")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("执行目录")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(pending.cwd)
-                            .font(.caption.monospaced())
+                        .frame(height: 88)
+                    } else {
+                        Text(pending.fullCommand)
+                            .font(.system(size: 13, weight: .medium, design: .monospaced))
                             .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    Spacer()
                 }
                 .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(colorScheme == .dark ? Color.black.opacity(0.36) : Color.white.opacity(0.55))
+                )
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(.white.opacity(0.18), lineWidth: 0.65)
+                        .strokeBorder(.white.opacity(colorScheme == .dark ? 0.16 : 0.55), lineWidth: 0.75)
                 )
+            }
 
-                Text("命令不使用 shell，但程序本身仍可能修改文件、联网或启动子进程。")
-                    .font(.caption)
+            HStack(spacing: 8) {
+                Image(systemName: "folder.fill")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("执行目录")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(pending.cwd)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(.white.opacity(0.18), lineWidth: 0.65)
+            )
 
-                HStack(spacing: 10) {
+            Text("命令不使用 shell，但程序本身仍可能修改文件、联网或启动子进程。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 10) {
+                if pending.isHighRisk {
+                    Button {
+                        decide("reject")
+                    } label: {
+                        Label("拒绝", systemImage: "xmark")
+                            .font(.callout.weight(.medium))
+                    }
+                    .liquidGlassButton(prominent: true)
+                    .keyboardShortcut(.defaultAction)
+                } else {
+                    Button {
+                        decide("reject")
+                    } label: {
+                        Label("拒绝", systemImage: "xmark")
+                            .font(.callout.weight(.medium))
+                    }
+                    .liquidGlassButton()
+                    .keyboardShortcut(.cancelAction)
+                }
+
+                Spacer()
+
+                GlassActionGroup(spacing: 8) {
+                    if pending.canAlwaysAllow {
+                        Button("始终允许此目录下的 \(pending.programName)") {
+                            decide("always_allow")
+                        }
+                        .liquidGlassButton()
+                    }
+
                     if pending.isHighRisk {
                         Button {
-                            decide("reject")
+                            decide("allow_once")
                         } label: {
-                            Label("拒绝", systemImage: "xmark")
+                            Label("允许一次", systemImage: "checkmark")
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        .liquidGlassButton()
+                    } else {
+                        Button {
+                            decide("allow_once")
+                        } label: {
+                            Label("允许一次", systemImage: "checkmark")
                                 .font(.callout.weight(.medium))
                         }
                         .liquidGlassButton(prominent: true)
                         .keyboardShortcut(.defaultAction)
-                    } else {
-                        Button {
-                            decide("reject")
-                        } label: {
-                            Label("拒绝", systemImage: "xmark")
-                                .font(.callout.weight(.medium))
-                        }
-                        .liquidGlassButton()
-                        .keyboardShortcut(.cancelAction)
-                    }
-
-                    Spacer()
-
-                    GlassActionGroup(spacing: 8) {
-                        if pending.canAlwaysAllow {
-                            Button("始终允许此目录下的 \(pending.programName)") {
-                                decide("always_allow")
-                            }
-                            .liquidGlassButton()
-                        }
-
-                        if pending.isHighRisk {
-                            Button {
-                                decide("allow_once")
-                            } label: {
-                                Label("允许一次", systemImage: "checkmark")
-                                    .font(.callout.weight(.medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .liquidGlassButton()
-                        } else {
-                            Button {
-                                decide("allow_once")
-                            } label: {
-                                Label("允许一次", systemImage: "checkmark")
-                                    .font(.callout.weight(.medium))
-                            }
-                            .liquidGlassButton(prominent: true)
-                            .keyboardShortcut(.defaultAction)
-                        }
                     }
                 }
-                .padding(.top, 2)
             }
+            .padding(.top, 2)
+        }
         .padding(20)
         .frame(width: 560)
         .fixedSize(horizontal: false, vertical: true)
@@ -1429,16 +1476,10 @@ struct ApprovalView: View {
                     let pulse = (sin(context.date.timeIntervalSinceReferenceDate * 4.5) + 1.0) * 0.5
                     ZStack {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(
-                                Color.red.opacity(0.22 + 0.50 * pulse),
-                                lineWidth: 5 + 3 * pulse
-                            )
+                            .strokeBorder(Color.red.opacity(0.22 + 0.50 * pulse), lineWidth: 5 + 3 * pulse)
                             .blur(radius: 4 + 4 * pulse)
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(
-                                Color.red.opacity(0.32 + 0.68 * pulse),
-                                lineWidth: 2.2 + 1.8 * pulse
-                            )
+                            .strokeBorder(Color.red.opacity(0.32 + 0.68 * pulse), lineWidth: 2.2 + 1.8 * pulse)
                     }
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
@@ -1448,21 +1489,276 @@ struct ApprovalView: View {
     }
 }
 
+// MARK: - Live MCP Log Viewer
+
+struct MCPLogEntry: Identifiable, Equatable {
+    let id: Int
+    let text: String
+}
+
+@MainActor
+final class MCPLogController: ObservableObject {
+    @Published var entries: [MCPLogEntry] = []
+    @Published var autoScroll = true
+    @Published var justCopied = false
+    @Published var fileSizeText = "0 B"
+    private var timer: Timer?
+    private var lastSignature = ""
+    private let maxLines = 600
+    let logURL = PrivateStorage.defaultStateDir.appendingPathComponent("mcp.log")
+
+    func startTailing() {
+        refresh(force: true)
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh(force: false) }
+        }
+    }
+
+    func stopTailing() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func refresh(force: Bool) {
+        let fm = FileManager.default
+        guard let attrs = try? fm.attributesOfItem(atPath: logURL.path) else {
+            if !entries.isEmpty || force {
+                entries = []
+                fileSizeText = "0 B"
+                lastSignature = ""
+            }
+            return
+        }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let sig = "\(size)-\(mtime)"
+        guard force || sig != lastSignature else { return }
+        lastSignature = sig
+        fileSizeText = ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
+
+        guard let data = try? readTail(url: logURL, maxBytes: 256 * 1024),
+              let content = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            return
+        }
+        let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        let sliced = lines.count > maxLines ? Array(lines.suffix(maxLines)) : lines
+        entries = sliced.enumerated().map { MCPLogEntry(id: $0.offset, text: $0.element) }
+    }
+
+    private func readTail(url: URL, maxBytes: Int64) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let end = try handle.seekToEnd()
+        if end > UInt64(maxBytes) {
+            try handle.seek(toOffset: end - UInt64(maxBytes))
+            let raw = try handle.readToEnd() ?? Data()
+            if let firstNewline = raw.firstIndex(of: 0x0A) {
+                return raw.suffix(from: raw.index(after: firstNewline))
+            }
+            return raw
+        }
+        try handle.seek(toOffset: 0)
+        return try handle.readToEnd() ?? Data()
+    }
+
+    func copyAll() {
+        let text = entries.map(\.text).joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        justCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self] in
+            self?.justCopied = false
+        }
+    }
+
+    func clearLogs() {
+        if FileManager.default.fileExists(atPath: logURL.path) {
+            _ = truncate(logURL.path, 0)
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logURL.path)
+        lastSignature = ""
+        refresh(force: true)
+    }
+}
+
+struct MCPLogView: View {
+    @ObservedObject var logController: MCPLogController
+    @Environment(\.colorScheme) private var colorScheme
+
+    private func lineColor(for text: String) -> Color {
+        if text.contains("ERROR") || text.contains("失败") || text.contains("Exception") {
+            return .red
+        }
+        if text.contains("WARN") || text.contains("403") {
+            return .orange
+        }
+        if text.contains("[bridge]") || text.contains("[dock]") {
+            return colorScheme == .dark ? Color(red: 0.56, green: 0.80, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78)
+        }
+        return .primary.opacity(0.88)
+    }
+
+    var body: some View {
+        ZStack {
+            LiquidGlassBackdropLayer()
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("MCP 实时日志")
+                                .font(.title3.weight(.semibold))
+                            StatusPill(
+                                text: logController.autoScroll ? "实时滚动" : "已暂停滚动",
+                                tint: logController.autoScroll ? .green : .secondary
+                            )
+                        }
+                        Text("\(logController.logURL.path) · \(logController.entries.count) 行 · \(logController.fileSizeText)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer()
+
+                    GlassActionGroup(spacing: 8) {
+                        Button {
+                            logController.autoScroll.toggle()
+                        } label: {
+                            Label(
+                                logController.autoScroll ? "暂停滚动" : "恢复滚动",
+                                systemImage: logController.autoScroll ? "pause.fill" : "arrow.down.to.line"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .liquidGlassButton(prominent: !logController.autoScroll)
+
+                        Button {
+                            logController.copyAll()
+                        } label: {
+                            Label(
+                                logController.justCopied ? "已复制" : "复制",
+                                systemImage: logController.justCopied ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(.caption.weight(.medium))
+                        }
+                        .liquidGlassButton()
+                        .disabled(logController.entries.isEmpty)
+
+                        Button {
+                            logController.clearLogs()
+                        } label: {
+                            Label("清空", systemImage: "trash")
+                                .font(.caption.weight(.medium))
+                        }
+                        .liquidGlassButton()
+                        .disabled(logController.entries.isEmpty)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .liquidGlassPanel(cornerRadius: 18)
+
+                Group {
+                    if logController.entries.isEmpty {
+                        VStack(spacing: 10) {
+                            Spacer()
+                            Image(systemName: "doc.plaintext")
+                                .font(.system(size: 30))
+                                .foregroundStyle(.secondary.opacity(0.7))
+                            Text("暂无 MCP 运行日志")
+                                .font(.headline)
+                                .foregroundStyle(.secondary)
+                            Text("启动本机命令或 Agent 派活通道后，实时日志会滚动显示在这里")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ScrollViewReader { proxy in
+                            ScrollView(.vertical) {
+                                LazyVStack(alignment: .leading, spacing: 3) {
+                                    ForEach(logController.entries) { entry in
+                                        Text(entry.text)
+                                            .font(.system(size: 12, design: .monospaced))
+                                            .foregroundStyle(lineColor(for: entry.text))
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .id(entry.id)
+                                    }
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("mcp-log-bottom")
+                                }
+                                .padding(12)
+                                .frame(maxWidth: .infinity)
+                            }
+                            .onAppear {
+                                if logController.autoScroll {
+                                    proxy.scrollTo("mcp-log-bottom", anchor: .bottom)
+                                }
+                            }
+                            .onChange(of: logController.entries) { _, _ in
+                                if logController.autoScroll {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        proxy.scrollTo("mcp-log-bottom", anchor: .bottom)
+                                    }
+                                }
+                            }
+                            .onChange(of: logController.autoScroll) { _, enabled in
+                                if enabled {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        proxy.scrollTo("mcp-log-bottom", anchor: .bottom)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(colorScheme == .dark ? Color.black.opacity(0.36) : Color.white.opacity(0.46))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.white.opacity(colorScheme == .dark ? 0.14 : 0.45), lineWidth: 0.75)
+                )
+                .liquidGlassPanel(cornerRadius: 18)
+            }
+            .padding(.top, 4)
+            .padding(.horizontal, 16)
+            .padding(.bottom, 16)
+        }
+        .frame(minWidth: 560, minHeight: 320)
+        .onAppear { logController.startTailing() }
+        .onDisappear { logController.stopTailing() }
+    }
+}
+
 // MARK: - AppDelegate
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     nonisolated override init() { super.init() }
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
     private var statusSummaryItem: NSMenuItem!
+    private var dockSummaryItem: NSMenuItem!
     private var window: NSWindow?
+    private var mcpLogWindow: NSWindow?
     private var approvalWindow: NSWindow?
     private var loginItem: NSMenuItem!
     private var serviceAutostartItem: NSMenuItem!
     private var launchedAtLogin = false
     private var lastIconState: MenuBarIconState?
     private let controller = DockController()
+    private let claudeDock = ClaudeDockController()
+    private let mcpLogController = MCPLogController()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         launchedAtLogin = isLoginLaunch()
@@ -1472,13 +1768,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyStatusIcon(state: .stopped)
 
         let menu = NSMenu()
-        statusSummaryItem = menu.addItem(withTitle: "○ 本机服务已停止", action: nil, keyEquivalent: "")
+        statusSummaryItem = menu.addItem(withTitle: "○ 本机命令已停止", action: nil, keyEquivalent: "")
         statusSummaryItem.isEnabled = false
+        dockSummaryItem = menu.addItem(withTitle: "○ Agent 派活已停止", action: nil, keyEquivalent: "")
+        dockSummaryItem.isEnabled = false
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "打开 Gemini Helper", action: #selector(openWindow), keyEquivalent: "")
+        menu.addItem(withTitle: "查看 MCP 日志", action: #selector(openMCPLogWindow), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
         loginItem = menu.addItem(withTitle: "登录时自动启动", action: #selector(toggleLoginItem), keyEquivalent: "")
-        serviceAutostartItem = menu.addItem(withTitle: "自动启动服务", action: #selector(toggleServiceAutostart), keyEquivalent: "")
+        serviceAutostartItem = menu.addItem(withTitle: "自动启动双向通道", action: #selector(toggleServiceAutostart), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
         menu.addItem(withTitle: "退出 Gemini Helper", action: #selector(quit), keyEquivalent: "q")
         self.menu = menu
@@ -1488,11 +1787,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.action = #selector(statusItemClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+        Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updatePresentation() }
         }
         if !launchedAtLogin { openWindow() }
-        if controller.autoStartService { controller.start() }
+        if controller.autoStartService {
+            controller.start()
+            claudeDock.start()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        controller.stop()
+        claudeDock.stop()
     }
 
     private func applyStatusIcon(state: MenuBarIconState) {
@@ -1502,9 +1809,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.imagePosition = .imageOnly
         switch state {
         case .running:
-            statusItem.button?.toolTip = "Gemini Helper · 本机服务运行中"
+            statusItem.button?.toolTip = "Gemini Helper · 通道运行中"
         case .stopped:
-            statusItem.button?.toolTip = "Gemini Helper · 本机服务已停止"
+            statusItem.button?.toolTip = "Gemini Helper · 通道已停止"
         case .pending:
             statusItem.button?.toolTip = "Gemini Helper · 有命令等待审核"
         }
@@ -1522,6 +1829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         serviceAutostartItem.state = controller.autoStartService ? .on : .off
         statusSummaryItem.title = controller.isRunning ? "● \(controller.status)" : "○ \(controller.status)"
+        dockSummaryItem.title = claudeDock.isRunning ? "● \(claudeDock.statusText)" : "○ \(claudeDock.statusText)"
     }
 
     @objc private func toggleLoginItem() {
@@ -1543,7 +1851,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleServiceAutostart() {
         controller.autoStartService.toggle()
         updateMenuState()
-        if controller.autoStartService { controller.start() }
+        if controller.autoStartService {
+            controller.start()
+            claudeDock.start()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1555,13 +1866,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let state: MenuBarIconState
         if controller.pending != nil {
             state = .pending
-        } else if controller.isRunning {
+        } else if controller.isRunning || claudeDock.isRunning {
             state = .running
         } else {
             state = .stopped
         }
         applyStatusIcon(state: state)
         statusSummaryItem.title = controller.isRunning ? "● \(controller.status)" : "○ \(controller.status)"
+        dockSummaryItem.title = claudeDock.isRunning ? "● \(claudeDock.statusText)" : "○ \(claudeDock.statusText)"
 
         guard let pending = controller.pending else {
             approvalWindow?.close()
@@ -1660,7 +1972,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openWindow() {
         if window == nil {
-            let hosting = NSHostingController(rootView: RootView(controller: controller))
+            let hosting = NSHostingController(rootView: RootView(controller: controller, claudeDock: claudeDock) { [weak self] in
+                self?.openMCPLogWindow()
+            })
             let newWindow = NSWindow(contentViewController: hosting)
             newWindow.title = "Gemini Helper"
             newWindow.titleVisibility = .hidden
@@ -1669,14 +1983,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             newWindow.isMovableByWindowBackground = true
             newWindow.isOpaque = false
             newWindow.backgroundColor = .clear
-            newWindow.minSize = NSSize(width: 780, height: 460)
-            newWindow.setContentSize(NSSize(width: 920, height: 560))
+            newWindow.minSize = NSSize(width: 820, height: 500)
+            newWindow.setContentSize(NSSize(width: 960, height: 580))
             newWindow.isReleasedWhenClosed = false
+            newWindow.delegate = self
             newWindow.center()
             window = newWindow
         }
+        NSApplication.shared.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func openMCPLogWindow() {
+        if mcpLogWindow == nil {
+            let hosting = NSHostingController(rootView: MCPLogView(logController: mcpLogController))
+            let newWindow = NSWindow(contentViewController: hosting)
+            newWindow.title = "MCP 实时日志"
+            newWindow.titleVisibility = .hidden
+            newWindow.titlebarAppearsTransparent = true
+            newWindow.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+            newWindow.isMovableByWindowBackground = true
+            newWindow.isOpaque = false
+            newWindow.backgroundColor = .clear
+            newWindow.minSize = NSSize(width: 560, height: 320)
+            newWindow.setContentSize(NSSize(width: 760, height: 460))
+            newWindow.isReleasedWhenClosed = false
+            newWindow.delegate = self
+            newWindow.center()
+            mcpLogWindow = newWindow
+        }
+        mcpLogController.startTailing()
+        NSApplication.shared.setActivationPolicy(.regular)
+        mcpLogWindow?.makeKeyAndOrderFront(nil)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if (notification.object as? NSWindow) === mcpLogWindow {
+            mcpLogController.stopTailing()
+        }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            let hasVisibleMain = window?.isVisible == true || window?.isMiniaturized == true
+            let hasVisibleLog = mcpLogWindow?.isVisible == true || mcpLogWindow?.isMiniaturized == true
+            if !hasVisibleMain && !hasVisibleLog {
+                NSApplication.shared.setActivationPolicy(.accessory)
+            }
+        }
     }
 
     @objc private func statusItemClicked() {
