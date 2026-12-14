@@ -32,7 +32,11 @@ CERT="$WORK/identity.crt"
 security find-certificate -c "$IDENTITY" -p "$KEYCHAIN" > "$CERT"
 FINGERPRINT="$(openssl x509 -in "$CERT" -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')"
 
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+if [[ ! -f "$ROOT/Resources/AppIcon.icns" ]]; then
+  xcrun swift "$ROOT/generate_icon.swift" "$ROOT/Resources"
+fi
+cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 xcrun swiftc -O -whole-module-optimization "$ROOT/main.swift" -o "$APP/Contents/MacOS/GeminiHelper"
 strip -x "$APP/Contents/MacOS/GeminiHelper"
 cat > "$APP/Contents/Info.plist" <<'EOF'
@@ -43,6 +47,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleName</key><string>GeminiHelper</string>
   <key>CFBundleIdentifier</key><string>com.geminihelper.local</string>
   <key>CFBundleExecutable</key><string>GeminiHelper</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>
   <key>LSUIElement</key><true/>

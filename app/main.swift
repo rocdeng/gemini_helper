@@ -3,6 +3,10 @@ import ServiceManagement
 import SwiftUI
 
 struct PendingCommand: Codable {
+    static let highRiskCommands: Set<String> = [
+        "rm", "rmdir", "shred", "sudo", "su", "dd", "diskutil", "mkfs", "shutdown", "reboot",
+    ]
+
     let job_id: String
     let command: String
     let args: [String]
@@ -14,6 +18,7 @@ struct PendingCommand: Codable {
     var program: String { executable ?? URL(fileURLWithPath: command).lastPathComponent }
     var programName: String { URL(fileURLWithPath: program).lastPathComponent }
     var canAlwaysAllow: Bool { can_always_allow ?? true }
+    var isHighRisk: Bool { can_always_allow == false || Self.highRiskCommands.contains(programName) }
 }
 
 struct ServiceConfig: Codable {
@@ -24,9 +29,7 @@ struct ServiceConfig: Codable {
 }
 
 struct CommandLog: Identifiable {
-    private static let highRiskCommands: Set<String> = [
-        "rm", "rmdir", "shred", "sudo", "su", "dd", "diskutil", "mkfs", "shutdown", "reboot",
-    ]
+    private static let highRiskCommands = PendingCommand.highRiskCommands
     private static let searchPaths = [
         "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin",
     ]
@@ -423,13 +426,13 @@ enum MenuBarIconFactory {
         let image = NSImage(size: size, flipped: false) { _ in
             let strokeColor = NSColor.labelColor
 
-            // Rounded terminal badge frame (shifted slightly down-left to give the Gemini sparkle room)
-            let badgeRect = NSRect(x: 1.5, y: 2.0, width: 13.5, height: 11.5)
-            let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 3.1, yRadius: 3.1)
+            // Rounded-square terminal badge (shifted slightly down-left to give the Gemini star room)
+            let badgeRect = NSRect(x: 1.6, y: 1.8, width: 12.8, height: 12.2)
+            let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: 3.2, yRadius: 3.2)
 
-            // Four-point Gemini sparkle centered at top-right corner of the badge
-            let sparkleCenter = NSPoint(x: 14.3, y: 13.6)
-            let sparkleOuter: CGFloat = state == .pending ? 3.4 : 3.0
+            // Four-point Gemini sparkle nested at top-right corner of the badge
+            let sparkleCenter = NSPoint(x: 14.0, y: 13.7)
+            let sparkleOuter: CGFloat = state == .pending ? 3.4 : 3.25
             let sparkleInner: CGFloat = sparkleOuter * 0.30
             let sparklePath = Self.sparklePath(center: sparkleCenter, outer: sparkleOuter, inner: sparkleInner)
 
@@ -438,8 +441,8 @@ enum MenuBarIconFactory {
                 strokeColor.setFill()
                 badgePath.fill()
 
-                // Cut out a halo around the sparkle so it reads cleanly against the filled badge
-                let haloPath = Self.sparklePath(center: sparkleCenter, outer: sparkleOuter + 1.25, inner: sparkleInner + 0.45)
+                // Cut out a crisp halo around the sparkle so it separates cleanly from the filled badge
+                let haloPath = Self.sparklePath(center: sparkleCenter, outer: sparkleOuter + 1.35, inner: sparkleInner + 0.55)
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current?.compositingOperation = .clear
                 haloPath.fill()
@@ -457,12 +460,12 @@ enum MenuBarIconFactory {
                 sparklePath.fill()
 
             case .stopped:
-                // Mask out the corner behind the sparkle before stroking the rounded frame
+                // Outline-only frame + hollow outlined sparkle for clear visual contrast with running state
                 badgePath.lineWidth = 1.35
                 strokeColor.setStroke()
                 badgePath.stroke()
 
-                let haloPath = Self.sparklePath(center: sparkleCenter, outer: sparkleOuter + 1.15, inner: sparkleInner + 0.35)
+                let haloPath = Self.sparklePath(center: sparkleCenter, outer: sparkleOuter + 1.2, inner: sparkleInner + 0.45)
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current?.compositingOperation = .clear
                 haloPath.fill()
@@ -475,18 +478,20 @@ enum MenuBarIconFactory {
                 strokeColor.setStroke()
                 prompt.stroke()
 
-                strokeColor.setFill()
-                sparklePath.fill()
+                sparklePath.lineWidth = 1.2
+                sparklePath.lineJoinStyle = .round
+                strokeColor.setStroke()
+                sparklePath.stroke()
 
             case .pending:
                 strokeColor.setFill()
                 badgePath.fill()
 
                 let haloPath = NSBezierPath(ovalIn: NSRect(
-                    x: sparkleCenter.x - 4.2,
-                    y: sparkleCenter.y - 4.2,
-                    width: 8.4,
-                    height: 8.4
+                    x: sparkleCenter.x - 4.3,
+                    y: sparkleCenter.y - 4.3,
+                    width: 8.6,
+                    height: 8.6
                 ))
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current?.compositingOperation = .clear
@@ -499,12 +504,12 @@ enum MenuBarIconFactory {
                 prompt.stroke()
                 NSGraphicsContext.restoreGraphicsState()
 
-                // Prominent badge circle + sparkle for pending approval attention
-                let dotRect = NSRect(x: sparkleCenter.x - 3.1, y: sparkleCenter.y - 3.1, width: 6.2, height: 6.2)
+                // Prominent circular attention badge with knocked-out 4-point star
+                let dotRect = NSRect(x: sparkleCenter.x - 3.2, y: sparkleCenter.y - 3.2, width: 6.4, height: 6.4)
                 strokeColor.setFill()
                 NSBezierPath(ovalIn: dotRect).fill()
 
-                let innerSparkle = Self.sparklePath(center: sparkleCenter, outer: 2.2, inner: 0.7)
+                let innerSparkle = Self.sparklePath(center: sparkleCenter, outer: 2.25, inner: 0.72)
                 NSGraphicsContext.saveGraphicsState()
                 NSGraphicsContext.current?.compositingOperation = .clear
                 innerSparkle.fill()
@@ -734,37 +739,29 @@ struct GlassActionGroup<Content: View>: View {
 struct GeminiAppEmblem: View {
     var size: CGFloat = 34
     var isRunning: Bool = true
-    @Environment(\.colorScheme) private var colorScheme
+
+    private static let bundledIcon: NSImage? = {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return NSApp.applicationIconImage
+    }()
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: isRunning
-                            ? (colorScheme == .dark
-                                ? [Color(white: 0.34), Color(white: 0.20)]
-                                : [Color(white: 0.26), Color(white: 0.14)])
-                            : [Color.secondary.opacity(0.45), Color.secondary.opacity(0.28)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-                        .strokeBorder(.white.opacity(0.35), lineWidth: 0.75)
-                )
-                .shadow(color: .black.opacity(0.14), radius: 6, x: 0, y: 2)
-
-            Image(systemName: "terminal")
-                .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(.white)
-                .offset(x: -1.5, y: 1.5)
-
-            Image(systemName: "sparkle")
-                .font(.system(size: size * 0.28, weight: .bold))
-                .foregroundStyle(.white.opacity(0.92))
-                .offset(x: size * 0.24, y: -size * 0.24)
+        Group {
+            if let icon = Self.bundledIcon {
+                Image(nsImage: icon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: size * 1.18, height: size * 1.18)
+                    .saturation(isRunning ? 1.0 : 0.25)
+                    .opacity(isRunning ? 1.0 : 0.68)
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .fill(.quaternary)
+            }
         }
         .frame(width: size, height: size)
     }
@@ -1259,19 +1256,22 @@ struct ApprovalView: View {
     let decide: (String) -> Void
     @Environment(\.colorScheme) private var colorScheme
 
-    var body: some View {
-        ZStack {
-            LiquidGlassBackdropLayer()
+    private var isLongCommand: Bool {
+        pending.fullCommand.contains("\n") || pending.fullCommand.count > 68
+    }
 
-            VStack(alignment: .leading, spacing: 16) {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
                     ZStack {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(
                                 LinearGradient(
-                                    colors: colorScheme == .dark
-                                        ? [Color(white: 0.34), Color(white: 0.20)]
-                                        : [Color(white: 0.26), Color(white: 0.14)],
+                                    colors: pending.isHighRisk
+                                        ? [Color.red.opacity(0.92), Color.red.opacity(0.68)]
+                                        : (colorScheme == .dark
+                                            ? [Color(white: 0.34), Color(white: 0.20)]
+                                            : [Color(white: 0.26), Color(white: 0.14)]),
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 )
@@ -1287,11 +1287,16 @@ struct ApprovalView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Gemini 请求执行本机命令")
-                            .font(.title3.weight(.semibold))
-                        Text("请核对完整命令与执行目录后再放行")
+                        HStack(spacing: 8) {
+                            Text("Gemini 请求执行本机命令")
+                                .font(.title3.weight(.semibold))
+                            if pending.isHighRisk {
+                                StatusPill(text: "高危命令", tint: .red, coloredText: true)
+                            }
+                        }
+                        Text(pending.isHighRisk ? "高危操作仅支持逐次放行，请仔细核对命令与目录" : "请核对完整命令与执行目录后再放行")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(pending.isHighRisk ? .red.opacity(0.85) : .secondary)
                     }
                     Spacer()
                 }
@@ -1301,25 +1306,35 @@ struct ApprovalView: View {
                     Text("命令内容")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
-                    ScrollView {
-                        Text(pending.fullCommand)
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    Group {
+                        if isLongCommand {
+                            ScrollView {
+                                Text(pending.fullCommand)
+                                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(height: 88)
+                        } else {
+                            Text(pending.fullCommand)
+                                .font(.system(size: 13, weight: .medium, design: .monospaced))
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
-                    .frame(minHeight: 44, maxHeight: 110)
-                    .padding(12)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                     .background(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .fill(
                                 colorScheme == .dark
                                     ? Color.black.opacity(0.36)
-                                    : Color.white.opacity(0.50)
+                                    : Color.white.opacity(0.55)
                             )
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                            .strokeBorder(.white.opacity(colorScheme == .dark ? 0.16 : 0.50), lineWidth: 0.75)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(.white.opacity(colorScheme == .dark ? 0.16 : 0.55), lineWidth: 0.75)
                     )
                 }
 
@@ -1351,14 +1366,25 @@ struct ApprovalView: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 10) {
-                    Button {
-                        decide("reject")
-                    } label: {
-                        Label("拒绝", systemImage: "xmark")
-                            .font(.callout.weight(.medium))
+                    if pending.isHighRisk {
+                        Button {
+                            decide("reject")
+                        } label: {
+                            Label("拒绝", systemImage: "xmark")
+                                .font(.callout.weight(.medium))
+                        }
+                        .liquidGlassButton(prominent: true)
+                        .keyboardShortcut(.defaultAction)
+                    } else {
+                        Button {
+                            decide("reject")
+                        } label: {
+                            Label("拒绝", systemImage: "xmark")
+                                .font(.callout.weight(.medium))
+                        }
+                        .liquidGlassButton()
+                        .keyboardShortcut(.cancelAction)
                     }
-                    .liquidGlassButton()
-                    .keyboardShortcut(.cancelAction)
 
                     Spacer()
 
@@ -1370,25 +1396,55 @@ struct ApprovalView: View {
                             .liquidGlassButton()
                         }
 
-                        Button {
-                            decide("allow_once")
-                        } label: {
-                            Label("允许一次", systemImage: "checkmark")
-                                .font(.callout.weight(.medium))
+                        if pending.isHighRisk {
+                            Button {
+                                decide("allow_once")
+                            } label: {
+                                Label("允许一次", systemImage: "checkmark")
+                                    .font(.callout.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .liquidGlassButton()
+                        } else {
+                            Button {
+                                decide("allow_once")
+                            } label: {
+                                Label("允许一次", systemImage: "checkmark")
+                                    .font(.callout.weight(.medium))
+                            }
+                            .liquidGlassButton(prominent: true)
+                            .keyboardShortcut(.defaultAction)
                         }
-                        .liquidGlassButton(prominent: true)
-                        .keyboardShortcut(.defaultAction)
                     }
                 }
                 .padding(.top, 2)
             }
-            .padding(20)
-            .liquidGlassPanel(cornerRadius: 22)
-            .padding(.top, 4)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 16)
+        .padding(20)
+        .frame(width: 560)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(LiquidGlassBackdropLayer())
+        .overlay {
+            if pending.isHighRisk {
+                TimelineView(.animation) { context in
+                    let pulse = (sin(context.date.timeIntervalSinceReferenceDate * 4.5) + 1.0) * 0.5
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(
+                                Color.red.opacity(0.22 + 0.50 * pulse),
+                                lineWidth: 5 + 3 * pulse
+                            )
+                            .blur(radius: 4 + 4 * pulse)
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(
+                                Color.red.opacity(0.32 + 0.68 * pulse),
+                                lineWidth: 2.2 + 1.8 * pulse
+                            )
+                    }
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
+            }
         }
-        .frame(width: 580)
     }
 }
 
@@ -1519,18 +1575,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.approvalWindow = nil
         }
         let hosting = NSHostingController(rootView: view)
-        let newWindow = NSWindow(contentViewController: hosting)
+        hosting.safeAreaRegions = []
+        hosting.sizingOptions = []
+        let fitted = hosting.sizeThatFits(in: CGSize(width: 560, height: CGFloat.greatestFiniteMagnitude))
+        let size = NSSize(width: 560, height: ceil(fitted.height))
+        let targetScreen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }
+            ?? NSScreen.main
+            ?? NSScreen.screens.first
+        let origin: NSPoint
+        if let visible = targetScreen?.visibleFrame {
+            origin = NSPoint(
+                x: round(visible.midX - size.width / 2),
+                y: round(visible.midY - size.height / 2)
+            )
+        } else {
+            origin = .zero
+        }
+        let frame = NSRect(origin: origin, size: size)
+        let newWindow = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        newWindow.contentViewController = hosting
         newWindow.title = "命令审核"
         newWindow.titleVisibility = .hidden
         newWindow.titlebarAppearsTransparent = true
-        newWindow.styleMask = [.titled, .fullSizeContentView]
         newWindow.isMovableByWindowBackground = true
         newWindow.isOpaque = false
         newWindow.backgroundColor = .clear
         newWindow.level = .floating
         newWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         newWindow.isReleasedWhenClosed = false
-        newWindow.center()
+        newWindow.setContentSize(size)
+        newWindow.setFrameOrigin(origin)
         approvalWindow = newWindow
         NSApplication.shared.activate(ignoringOtherApps: true)
         newWindow.makeKeyAndOrderFront(nil)
