@@ -52,6 +52,7 @@ struct ConvPoolSlot: Codable, Sendable {
     var reservedUntil: TimeInterval
     var lastUsedAt: TimeInterval
     var createdAt: TimeInterval
+    var title: String? = nil
 }
 
 struct ConvPoolStore: Codable, Sendable {
@@ -218,6 +219,23 @@ final class DockOrchestrator: @unchecked Sendable {
     }
 
     /// 删除侧边栏中已不存在的会话记录，返回清理后的池和移除数量。
+    /// 自动会话题名：[GH] 目录名，同名递增为 #2、#3。
+    static func nextSessionTitle(mountDir: String, existingTitles: [String]) -> String {
+        let base = URL(fileURLWithPath: mountDir).lastPathComponent
+        let prefix = "[GH] \(base.isEmpty ? "目录" : base)"
+        var used = Set<Int>()
+        for title in existingTitles {
+            if title == prefix {
+                used.insert(1)
+            } else if title.hasPrefix(prefix + " #"), let n = Int(title.dropFirst((prefix + " #").count)) {
+                used.insert(n)
+            }
+        }
+        var index = 1
+        while used.contains(index) { index += 1 }
+        return index == 1 ? prefix : "\(prefix) #\(index)"
+    }
+
     static func pruneMissingSlots(
         _ store: ConvPoolStore,
         existingConvIDs: Set<String>
@@ -459,8 +477,10 @@ final class DockOrchestrator: @unchecked Sendable {
         PrivateStorage.logMCP(component: "dock", message: "开始预建会话 mount=\(mountDir) count=\(safeCount)", stateDir: logDir)
 
         for i in 0..<safeCount {
+            let existingTitles = loadPool().mounts[mountDir]?.compactMap(\.title) ?? []
+            let title = Self.nextSessionTitle(mountDir: mountDir, existingTitles: existingTitles)
             let res = axLock.withLock(highPriority: true) {
-                driver.preparePoolSlot(targetDir: mountDir)
+                driver.preparePoolSlot(targetDir: mountDir, title: title)
             }
             if res.ok {
                 if !res.convID.isEmpty {
@@ -475,7 +495,8 @@ final class DockOrchestrator: @unchecked Sendable {
                                 taskID: nil,
                                 reservedUntil: 0,
                                 lastUsedAt: now,
-                                createdAt: now
+                                createdAt: now,
+                                title: title
                             ))
                         }
                         store.mounts[mountDir] = slots
@@ -606,6 +627,39 @@ final class DockOrchestrator: @unchecked Sendable {
         return (true, taskID, "已创建任务，正在派发")
     }
 
+    /// 派发前保证该挂载目录至少有一个空闲会话；没有则自动建 1 个。
+    private func ensureIdleSession(mountDir: String) -> AXDriverResult {
+        let slots = loadPool().mounts[mountDir] ?? []
+        if slots.contains(where: { $0.state != "busy" }) {
+            return AXDriverResult(ok: true, code: 0, message: "已有空闲会话", mountDir: mountDir)
+        }
+        guard slots.count < Self.maxIdleConvsPerMount else {
+            return AXDriverResult(ok: false, code: 13, error: "挂载 \(mountDir) 的会话都在忙碌，等待空闲会话")
+        }
+        let existingTitles = slots.compactMap(\.title)
+        let title = Self.nextSessionTitle(mountDir: mountDir, existingTitles: existingTitles)
+        PrivateStorage.logMCP(component: "dock", message: "没有空闲会话，自动创建 \(title)", stateDir: logDir)
+        let res = axLock.withLock(highPriority: true) {
+            driver.preparePoolSlot(targetDir: mountDir, title: title)
+        }
+        if !res.ok {
+            let reason = res.error.isEmpty ? res.message : res.error
+            PrivateStorage.logMCP(component: "dock", message: "ERROR 自动建会话失败：\(reason)", stateDir: logDir)
+            return AXDriverResult(ok: false, code: res.code, error: "自动建会话失败：\(reason)")
+        }
+        if res.ok, !res.convID.isEmpty {
+            let now = Date().timeIntervalSince1970
+            mutatePool { store in
+                var list = store.mounts[mountDir] ?? []
+                if !list.contains(where: { $0.convID == res.convID }) {
+                    list.append(ConvPoolSlot(convID: res.convID, state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: now, createdAt: now, title: title))
+                }
+                store.mounts[mountDir] = list
+            }
+        }
+        return res
+    }
+
     func dispatch(
         dir: String,
         brief: String,
@@ -646,6 +700,12 @@ final class DockOrchestrator: @unchecked Sendable {
             )
         }
         let mountDir = resolvedMount.mountDir
+        // 派发前先对账，清理用户已删除的旧会话，避免把陈旧记录当成可用会话
+        _ = reconcilePoolWithSidebar(openSidebar: true)
+        let ensured = ensureIdleSession(mountDir: mountDir)
+        guard ensured.ok else {
+            return makeErrorOutcome(code: ensured.code, taskID: "", convID: "", dir: canonDir, mountDir: mountDir, resultPath: "", message: ensured.error, started: started)
+        }
 
         // 如果已有预创建任务（异步派发），复用其 taskID 和目录；否则新建。
         let taskID = existingTaskID ?? Self.generateTaskID()

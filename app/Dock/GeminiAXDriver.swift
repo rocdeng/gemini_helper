@@ -68,6 +68,13 @@ final class GeminiAXDriver: @unchecked Sendable {
     static let sidebarMaxScrollSteps = 25
     static let sidebarScrollSettleUs: UInt32 = 150_000
     static let sidebarScrollRestoreUs: UInt32 = 100_000
+    static let renameMenuAppearTimeoutSec: Double = 2.0
+    static let renameFieldAppearTimeoutSec: Double = 2.0
+    static let renameConfirmWaitSec: Double = 1.5
+    static let renameMenuScanDepth = 16
+    static let renameMenuItemDepth = 8
+    static let renameParentMaxHops = 3
+    static let renamePollIntervalMs: UInt32 = 40
 
     init() {}
 
@@ -311,6 +318,53 @@ final class GeminiAXDriver: @unchecked Sendable {
         return nil
     }
 
+    static func isRenameMenuItem(title: String, desc: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return t == "重命名" || d == "重命名" || t == "rename" || d == "rename"
+            || t.contains("重命名") || d.contains("重命名") || t.contains("rename") || d.contains("rename")
+    }
+
+    static func isRenameConfirmButton(id: String, title: String, desc: String, enabled: Bool?) -> Bool {
+        if enabled == false { return false }
+        let idTrim = id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ["tab_stop_确认", "tab_stop_confirm", "tab_stop_save"].contains(idTrim) { return true }
+        let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !Set([d, t]).isDisjoint(with: ["确认", "重命名", "确定", "保存", "完成", "confirm", "rename", "ok", "save", "done"])
+    }
+
+    static func isMatchingConversationContextMenu(
+        menuId: String,
+        hasRenameItem: Bool,
+        frameWidth: Double,
+        targetConvId: String,
+        inTargetCell: Bool
+    ) -> Bool {
+        if inTargetCell {
+            if !menuId.isEmpty && menuId != targetConvId { return false }
+            return menuId == targetConvId || hasRenameItem
+        }
+        if menuId == targetConvId && hasRenameItem { return true }
+        return frameWidth > 0 && hasRenameItem
+    }
+
+    /// 网络访问权限提示的标题文案（Gemini 运行需要联网命令时弹出）。
+    static func isNetworkAccessPrompt(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // 宽松匹配：包含网络访问相关关键词即可
+        return t.contains("网络访问权限") || t.contains("访问互联网") || t.contains("network access")
+            || t.contains("access the internet") || t.contains("下载或共享数据")
+    }
+
+    /// 网络访问确认卡上的允许按钮。
+    static func isNetworkAllowButton(title: String, desc: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // 宽松匹配：包含"允许"或"allow"即可（可能带快捷键提示）
+        return t.contains("允许") || d.contains("允许") || t.contains("allow") || d.contains("allow")
+    }
+
     static func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
         if id == "tab_stop_允许" || id == "tab_stop_Allow" { return true }
         for text in [title, desc] {
@@ -392,7 +446,7 @@ final class GeminiAXDriver: @unchecked Sendable {
         )
     }
 
-    func preparePoolSlot(targetDir: String) -> AXDriverResult {
+    func preparePoolSlot(targetDir: String, title: String? = nil) -> AXDriverResult {
         guard AXIsProcessTrusted() else {
             return AXDriverResult(ok: false, code: 10, error: "缺少 macOS 辅助功能权限，请先在系统设置中勾选 Gemini Helper。")
         }
@@ -434,7 +488,10 @@ final class GeminiAXDriver: @unchecked Sendable {
         if !conn.ok {
             return AXDriverResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", targetDir: absDir, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
         }
-        let initPrompt = "[gapp-pool] 初始化后台可复用会话（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
+        // 给 Gemini 一点时间把全局 MCP 连接器加载进新会话，再发送第一条提示
+        Thread.sleep(forTimeInterval: 2.0)
+        let sessionTitle = (title?.isEmpty == false ? title! : "[GH] \(URL(fileURLWithPath: bestRoot).lastPathComponent)")
+        let initPrompt = "\(sessionTitle)\n初始化后台可复用会话（mount=\(bestRoot)），后续任务结果将写入 .gemini-task/<task_id>/result.md。请只回复 OK，不要修改任何文件。"
         let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
         if !sent.ok {
             return AXDriverResult(ok: false, code: 14, error: sent.error ?? "初始化会话发送失败", mountDir: bestRoot, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
@@ -448,6 +505,34 @@ final class GeminiAXDriver: @unchecked Sendable {
                 return true
             }
             return false
+        }
+
+        // 等待初始化提示真正执行完（检测到 OK 回复或会话就绪）
+        if !newConvId.isEmpty {
+            _ = waitUntil(timeoutSec: 30.0, intervalMs: 500) {
+                guard let w = getMainWindow(axApp) else { return false }
+                // 检查会话是否还在初始化（没有 stop_button 且输入框可用）
+                let hasStop = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "stop_button" }) != nil
+                let taReady = findComposerTextArea(w) != nil
+                return !hasStop && taReady
+            }
+        }
+        if let title, !title.isEmpty, !newConvId.isEmpty {
+            // 如果 Gemini 自动标题已经等于目标标题，就不再多做一次重命名
+            let currentDesc = getMainWindow(axApp)
+                .flatMap { listSidebarConversations($0).first(where: { $0.id == newConvId })?.desc } ?? ""
+            if currentDesc.contains(title) {
+                PrivateStorage.logMCP(component: "dock", message: "会话自动标题已匹配：\(title)", stateDir: PrivateStorage.defaultStateDir)
+            } else {
+                var renamed = renameConversation(convID: newConvId, title: title)
+                if !renamed.ok {
+                    Thread.sleep(forTimeInterval: 0.5)
+                    renamed = renameConversation(convID: newConvId, title: title)
+                }
+                if !renamed.ok {
+                    PrivateStorage.logMCP(component: "dock", message: "WARN 会话 \(newConvId) 重命名失败（已重试一次）：\(renamed.error)，继续使用", stateDir: PrivateStorage.defaultStateDir)
+                }
+            }
         }
         return AXDriverResult(
             ok: true,
@@ -464,6 +549,191 @@ final class GeminiAXDriver: @unchecked Sendable {
             restoreSteps: r.steps,
             restoreSec: r.elapsedSec
         )
+    }
+
+    /// 重命名侧边栏会话（移植自旧版 ax_helper 的 rename-conv）。
+    func renameConversation(convID: String, title: String) -> AXDriverResult {
+        let newTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !convID.isEmpty, !newTitle.isEmpty else {
+            return AXDriverResult(ok: false, code: 2, error: "renameConversation 需要 convID 与 title")
+        }
+        guard AXIsProcessTrusted(), let app = getGeminiApp() else {
+            return AXDriverResult(ok: false, code: 11, error: "Gemini.app 未运行，无法重命名会话")
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
+            return AXDriverResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏，无法重命名会话")
+        }
+        dismissStaleDialogs(axApp)
+        let search = findSidebarConversationWithScroll(axApp, convId: convID)
+        defer { _ = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: search.scrolled) }
+        guard let found = search.item else {
+            return AXDriverResult(ok: false, code: 13, error: "侧边栏未找到会话 \(convID)，无法重命名")
+        }
+        let btnNow = found.element
+
+        func findRenameMenuItem(_ menu: AXUIElement) -> AXUIElement? {
+            var items: [AXUIElement] = []
+            axFindAll(menu, maxDepth: Self.renameMenuItemDepth, pred: {
+                axString($0, kAXRoleAttribute) == "AXMenuItem"
+            }, out: &items)
+            return items.first {
+                Self.isRenameMenuItem(title: axString($0, kAXTitleAttribute), desc: axString($0, kAXDescriptionAttribute))
+            }
+        }
+
+        func findOpenContextMenu() -> AXUIElement? {
+            if let parent = axParent(btnNow) {
+                for child in axChildren(parent) where axString(child, kAXRoleAttribute) == "AXMenu" {
+                    let mid = axString(child, "AXIdentifier")
+                    let hasRename = findRenameMenuItem(child) != nil
+                    let fw = Double(axFrame(child)?.size.width ?? 0)
+                    if Self.isMatchingConversationContextMenu(menuId: mid, hasRenameItem: hasRename, frameWidth: fw, targetConvId: convID, inTargetCell: true) {
+                        return child
+                    }
+                }
+            }
+            if let mw = getMainWindow(axApp) {
+                var menus: [AXUIElement] = []
+                axFindAll(mw, maxDepth: Self.renameMenuScanDepth, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }, out: &menus)
+                for menu in menus {
+                    let mid = axString(menu, "AXIdentifier")
+                    let hasRename = findRenameMenuItem(menu) != nil
+                    let fw = Double(axFrame(menu)?.size.width ?? 0)
+                    if Self.isMatchingConversationContextMenu(menuId: mid, hasRenameItem: hasRename, frameWidth: fw, targetConvId: convID, inTargetCell: false) {
+                        return menu
+                    }
+                }
+            }
+            for child in axChildren(axApp) where axString(child, kAXRoleAttribute) == "AXMenu" {
+                let mid = axString(child, "AXIdentifier")
+                let hasRename = findRenameMenuItem(child) != nil
+                let fw = Double(axFrame(child)?.size.width ?? 0)
+                if Self.isMatchingConversationContextMenu(menuId: mid, hasRenameItem: hasRename, frameWidth: fw, targetConvId: convID, inTargetCell: false) {
+                    return child
+                }
+            }
+            return nil
+        }
+
+        func findSidebarMoreButton(_ convBtn: AXUIElement) -> AXUIElement? {
+            var cur: AXUIElement? = convBtn
+            for _ in 0..<Self.renameParentMaxHops {
+                guard let parent = cur.flatMap({ axParent($0) }) else { break }
+                let role = axString(parent, kAXRoleAttribute)
+                if role == "AXOutline" || role == "AXScrollArea" { break }
+                var candidates: [AXUIElement] = []
+                axFindAll(parent, maxDepth: Self.renameParentMaxHops, pred: { el in
+                    if CFEqual(el, convBtn) { return false }
+                    let r = axString(el, kAXRoleAttribute)
+                    if r == "AXMenuButton" { return true }
+                    guard r == "AXButton" else { return false }
+                    let all = "\(axString(el, "AXIdentifier")) \(axString(el, kAXDescriptionAttribute)) \(axString(el, kAXTitleAttribute)) \(axString(el, kAXHelpAttribute))".lowercased()
+                    return all.contains("more") || all.contains("menu") || all.contains("options")
+                        || all.contains("ellipsis") || all.contains("更多") || all.contains("选项") || all.contains("菜单")
+                }, out: &candidates)
+                if let first = candidates.first { return first }
+                cur = parent
+            }
+            return nil
+        }
+
+        var openedMenu: AXUIElement?
+        if let moreBtn = findSidebarMoreButton(btnNow) {
+            _ = axPress(moreBtn)
+            _ = waitUntil(timeoutSec: Self.renameMenuAppearTimeoutSec, intervalMs: Self.renamePollIntervalMs) {
+                openedMenu = findOpenContextMenu()
+                return openedMenu != nil
+            }
+        }
+        if openedMenu == nil {
+            _ = AXUIElementPerformAction(btnNow, kAXShowMenuAction as CFString)
+            _ = waitUntil(timeoutSec: Self.renameMenuAppearTimeoutSec, intervalMs: Self.renamePollIntervalMs) {
+                openedMenu = findOpenContextMenu()
+                return openedMenu != nil
+            }
+        }
+        if openedMenu == nil, let parent = axParent(btnNow) {
+            _ = AXUIElementPerformAction(parent, kAXShowMenuAction as CFString)
+            _ = waitUntil(timeoutSec: Self.renameMenuAppearTimeoutSec, intervalMs: Self.renamePollIntervalMs) {
+                openedMenu = findOpenContextMenu()
+                return openedMenu != nil
+            }
+        }
+        guard let menu = openedMenu else {
+            return AXDriverResult(ok: false, code: 14, error: "未能打开侧边栏会话菜单")
+        }
+        guard let renameItem = findRenameMenuItem(menu) else {
+            _ = axCancel(menu)
+            return AXDriverResult(ok: false, code: 14, error: "会话菜单未找到「重命名/Rename」")
+        }
+        guard axPress(renameItem) == .success else {
+            _ = axCancel(menu)
+            return AXDriverResult(ok: false, code: 14, error: "点击重命名菜单项失败")
+        }
+
+        var renameContainer: AXUIElement?
+        var renameField: AXUIElement?
+        _ = waitUntil(timeoutSec: Self.renameFieldAppearTimeoutSec, intervalMs: Self.renamePollIntervalMs) {
+            guard let mw = getMainWindow(axApp) else { return false }
+            if let sheet = axFind(mw, maxDepth: Self.renameMenuItemDepth, pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSheet" || r == "AXDialog" || r == "AXPopover"
+            }), let tf = axFind(sheet, maxDepth: Self.renameMenuItemDepth, pred: {
+                axString($0, kAXRoleAttribute) == "AXTextField"
+            }) {
+                renameContainer = sheet
+                renameField = tf
+                return true
+            }
+            if let area = findSidebarScrollArea(mw), let tf = axFind(area, maxDepth: Self.renameMenuScanDepth, pred: {
+                axString($0, kAXRoleAttribute) == "AXTextField"
+            }) {
+                renameContainer = area
+                renameField = tf
+                return true
+            }
+            return false
+        }
+        guard let tf = renameField else {
+            return AXDriverResult(ok: false, code: 14, error: "重命名后未找到标题输入框")
+        }
+        guard AXUIElementSetAttributeValue(tf, kAXValueAttribute as CFString, newTitle as CFTypeRef) == .success else {
+            return AXDriverResult(ok: false, code: 14, error: "写入重命名标题失败")
+        }
+        usleep(120_000)
+
+        var confirmed = false
+        if let container = renameContainer,
+           let confirmBtn = axFind(container, maxDepth: Self.renameMenuItemDepth, pred: {
+               guard axString($0, kAXRoleAttribute) == "AXButton" else { return false }
+               return Self.isRenameConfirmButton(
+                   id: axString($0, "AXIdentifier"),
+                   title: axString($0, kAXTitleAttribute),
+                   desc: axString($0, kAXDescriptionAttribute),
+                   enabled: axBool($0, kAXEnabledAttribute)
+               )
+           }), axPress(confirmBtn) == .success {
+            confirmed = true
+        }
+        if !confirmed, AXUIElementPerformAction(tf, kAXConfirmAction as CFString) == .success {
+            confirmed = true
+        }
+        guard confirmed else {
+            return AXDriverResult(ok: false, code: 14, error: "未能确认重命名")
+        }
+
+        _ = waitUntil(timeoutSec: Self.renameConfirmWaitSec, intervalMs: Self.renamePollIntervalMs) {
+            guard let mw = getMainWindow(axApp) else { return false }
+            if let current = listSidebarConversations(mw).first(where: { $0.id == convID }) {
+                if current.desc.contains(newTitle) || axString(current.element, kAXTitleAttribute).contains(newTitle) {
+                    return true
+                }
+            }
+            let stillSheet = axFind(mw, maxDepth: Self.renameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }) != nil
+            return !stillSheet
+        }
+        return AXDriverResult(ok: true, code: 0, message: "已重命名会话为 \(newTitle)", convID: convID)
     }
 
     func dispatch(
@@ -652,7 +922,19 @@ final class GeminiAXDriver: @unchecked Sendable {
                 return st.btnSelected || st.btnValueSelected || st.parentRowSelected
             }
             if selected, let window = getMainWindow(axApp) {
-                toolAllowed = performAllowToolConfirmation(window)
+                if performAllowNetworkAccess(window) {
+                    toolAllowed = "network_access"
+                } else {
+                    toolAllowed = performAllowToolConfirmation(window)
+                }
+            }
+        }
+
+        // 网络访问提示可能出现在任何状态（不只"需要注意"），只查 Gemini 主窗口
+        if toolAllowed == nil, let app = getGeminiApp() {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            if let mw = getMainWindow(axApp), performAllowNetworkAccess(mw) {
+                toolAllowed = "network_access"
             }
         }
 
@@ -862,6 +1144,12 @@ final class GeminiAXDriver: @unchecked Sendable {
 
     private func axChildren(_ el: AXUIElement) -> [AXUIElement] {
         axAttr(el, kAXChildrenAttribute) as? [AXUIElement] ?? []
+    }
+
+    private func axActions(_ el: AXUIElement) -> [String] {
+        var names: CFArray?
+        let err = AXUIElementCopyActionNames(el, &names)
+        return (err == .success && names != nil) ? (names as! [String]) : []
     }
 
     private func axParent(_ el: AXUIElement) -> AXUIElement? {
@@ -1879,6 +2167,88 @@ final class GeminiAXDriver: @unchecked Sendable {
         return (true, backupSkipped, nil)
     }
 
+    /// 打印 AX 树（调试用），写入 mcp.log。
+    func dumpAXTree(_ el: AXUIElement, depth: Int = 0, maxDepth: Int = 18, lines: inout [String]) {
+        if depth > maxDepth { return }
+        let indent = String(repeating: "  ", count: depth)
+        let role = axString(el, kAXRoleAttribute)
+        let sub = axString(el, kAXSubroleAttribute)
+        let id = axString(el, "AXIdentifier")
+        let title = axString(el, kAXTitleAttribute)
+        let desc = axString(el, kAXDescriptionAttribute)
+        let help = axString(el, kAXHelpAttribute)
+        let val = axAttr(el, kAXValueAttribute).map { "\($0)".replacingOccurrences(of: "\n", with: "\\n") } ?? ""
+        var parts = [role]
+        if !sub.isEmpty { parts.append("sub=\(sub)") }
+        if !id.isEmpty { parts.append("id=\(id)") }
+        if !title.isEmpty { parts.append("title=\(title.prefix(60))") }
+        if !desc.isEmpty { parts.append("desc=\(desc.prefix(60))") }
+        if !help.isEmpty { parts.append("help=\(help.prefix(40))") }
+        if !val.isEmpty && !val.hasPrefix("<AX") { parts.append("val=\(val.prefix(60))") }
+        lines.append("\(indent)- \(parts.joined(separator: " | "))")
+        for c in axChildren(el) {
+            dumpAXTree(c, depth: depth + 1, maxDepth: maxDepth, lines: &lines)
+        }
+    }
+
+    /// 抓取 Gemini 主窗口的 AX 树并写入 mcp.log（调试入口）。
+    func dumpAXTreeToLog() {
+        guard let app = getGeminiApp() else {
+            PrivateStorage.logMCP(component: "ax", message: "Gemini.app 未运行，无法抓取 AX 树", stateDir: PrivateStorage.defaultStateDir)
+            return
+        }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        var windows: [AXUIElement] = []
+        axFindAll(axApp, maxDepth: 3, pred: { axString($0, kAXRoleAttribute) == "AXWindow" }, out: &windows)
+        var lines: [String] = ["AX DUMP BEGIN pid=\(app.processIdentifier) windows=\(windows.count)"]
+        for (i, w) in windows.enumerated() {
+            lines.append("=== WINDOW \(i) ===")
+            dumpAXTree(w, maxDepth: 18, lines: &lines)
+        }
+        lines.append("AX DUMP END")
+        PrivateStorage.logMCP(component: "ax", message: lines.joined(separator: "\n"), stateDir: PrivateStorage.defaultStateDir)
+    }
+
+    /// 自动允许网络访问请求（仅在唯一匹配时点击，避免误点）。
+    func performAllowNetworkAccess(_ window: AXUIElement) -> Bool {
+        var titles: [AXUIElement] = []
+        axFindAll(window, maxDepth: 18, pred: { el in
+            // 提示标题可能是 AXGroup / AXStaticText / AXTextArea，不能限制角色
+            return [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains {
+                Self.isNetworkAccessPrompt(axString(el, $0))
+            }
+        }, out: &titles)
+
+        guard let title = titles.first else { return false }
+
+        var container = axParent(title)
+        for _ in 0..<3 {
+            guard let card = container, !CFEqual(card, window) else { return false }
+            let role = axString(card, kAXRoleAttribute)
+            if role != "AXGroup" && role != "AXSheet" { return false }
+            var buttons: [AXUIElement] = []
+            axFindAll(card, maxDepth: 12, pred: { el in
+                guard axString(el, kAXRoleAttribute) == "AXButton",
+                      axBool(el, kAXEnabledAttribute) == true else { return false }
+                let aid = axString(el, kAXIdentifierAttribute)
+                if aid == "tab_stop_允许" || aid == "tab_stop_Allow" { return true }
+                return Self.isNetworkAllowButton(
+                    title: axString(el, kAXTitleAttribute),
+                    desc: axString(el, kAXDescriptionAttribute)
+                )
+            }, out: &buttons)
+            guard buttons.count <= 1 else { return false }
+            if let button = buttons.first {
+                let pressed = axPress(button) == .success
+                PrivateStorage.logMCP(component: "dock", message: "网络访问提示：点击允许按钮 \(pressed ? "成功" : "失败")", stateDir: PrivateStorage.defaultStateDir)
+                return pressed
+            }
+            container = axParent(card)
+        }
+        PrivateStorage.logMCP(component: "dock", message: "网络访问提示：未找到允许按钮", stateDir: PrivateStorage.defaultStateDir)
+        return false
+    }
+
     private func performAllowToolConfirmation(_ window: AXUIElement) -> String? {
         let promptDepth = 18
         var titles: [AXUIElement] = []
@@ -1901,7 +2271,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             let role = axString(card, kAXRoleAttribute)
             if role != "AXGroup" && role != "AXSheet" { return nil }
             var buttons: [AXUIElement] = []
-            axFindAll(card, maxDepth: 3, pred: { el in
+            axFindAll(card, maxDepth: 12, pred: { el in
                 guard axString(el, kAXRoleAttribute) == "AXButton",
                       axBool(el, kAXEnabledAttribute) == true else { return false }
                 return Self.isAllowConfirmationButton(
