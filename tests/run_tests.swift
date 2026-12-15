@@ -139,7 +139,7 @@ struct TestRunner {
             let listResp = svc.runner.handleJSONRPC(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
             let tools = ((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
             let names = tools.compactMap { $0["name"] as? String }
-            expect(names == ["run_command"], "command channel must expose ONLY run_command, got \(names)")
+            expect(names == ["host_run_command"], "command channel must expose ONLY host_run_command, got \(names)")
 
             let unknownResp = svc.runner.handleJSONRPC([
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -209,6 +209,18 @@ struct TestRunner {
             expect(GeminiAXDriver.toolConfirmationName("Do you want to run \"git_status\"?") == "git_status", "English tool confirm matched")
             expect(GeminiAXDriver.isAllowConfirmationButton(id: "tab_stop_允许", title: "", desc: ""), "allow button id matched")
             expect(GeminiAXDriver.isAllowConfirmationButton(id: "", title: "Allow, always", desc: ""), "allow button title matched")
+            expect(GeminiAXDriver.isRenameMenuItem(title: "重命名", desc: ""), "Chinese rename menu matched")
+            expect(GeminiAXDriver.isRenameMenuItem(title: "Rename", desc: ""), "English rename menu matched")
+            expect(GeminiAXDriver.isRenameConfirmButton(id: "tab_stop_确认", title: "", desc: "", enabled: true), "confirm button id matched")
+            expect(GeminiAXDriver.isRenameConfirmButton(id: "", title: "保存", desc: "", enabled: true), "confirm button title matched")
+            expect(!GeminiAXDriver.isRenameConfirmButton(id: "", title: "保存", desc: "", enabled: false), "disabled confirm rejected")
+
+            expect(GeminiAXDriver.isNetworkAccessPrompt("我需要运行一个需要网络访问权限的命令。这可能包括访问互联网以下载或共享数据。"), "network access prompt matched")
+            expect(GeminiAXDriver.isNetworkAllowButton(title: "允许", desc: ""), "network allow button matched")
+            expect(GeminiAXDriver.isNetworkAllowButton(title: "", desc: "Allow"), "English allow button matched")
+            expect(!GeminiAXDriver.isNetworkAllowButton(title: "拒绝", desc: ""), "reject button not matched")
+            expect(GeminiAXDriver.isMatchingConversationContextMenu(menuId: "sidebar.conversation.c1", hasRenameItem: true, frameWidth: 100, targetConvId: "sidebar.conversation.c1", inTargetCell: true), "target cell menu matched")
+            expect(!GeminiAXDriver.isMatchingConversationContextMenu(menuId: "sidebar.conversation.c2", hasRenameItem: true, frameWidth: 100, targetConvId: "sidebar.conversation.c1", inTargetCell: true), "other cell menu rejected")
         }
 
         runTest("DockOrchestrator DONE marker, truncation & pool pruning") {
@@ -243,6 +255,11 @@ struct TestRunner {
             let allGone = DockOrchestrator.pruneMissingSlots(store, existingConvIDs: [])
             expect(allGone.removed == 2, "removes all slots when none exist")
             expect(allGone.store.mounts["/proj"] == nil, "drops empty mount entry")
+
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: []) == "[GH] ID7", "first title")
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: ["[GH] ID7"]) == "[GH] ID7 #2", "second title")
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: ["[GH] ID7", "[GH] ID7 #2"]) == "[GH] ID7 #3", "third title")
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: ["[GH] ID7", "[GH] ID7 #3"]) == "[GH] ID7 #2", "fills gap")
         }
 
         runTest("DockMCPService JSON-RPC tool isolation (dispatch / followup / status ONLY)") {
@@ -258,9 +275,9 @@ struct TestRunner {
 
             let rejectResp = svc.handleJSONRPC([
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                "params": ["name": "run_command", "arguments": ["command": "pwd", "cwd": tmp.path]],
+                "params": ["name": "host_run_command", "arguments": ["command": "pwd", "cwd": tmp.path]],
             ])
-            expect(rejectResp?["error"] != nil, "run_command must be rejected on dock channel")
+            expect(rejectResp?["error"] != nil, "host_run_command must be rejected on dock channel")
 
             do {
                 try svc.start()

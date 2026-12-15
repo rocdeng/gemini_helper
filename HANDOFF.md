@@ -6,7 +6,7 @@
 
 - `app/Shared/PrivateStorage.swift`：`0700`/`0600` 私有存储、原子写入、日志轮转（5MB）、`SecRandomCopyBytes` Bearer Token、`flock` 文件锁
 - `app/Server/LocalHTTPServer.swift`：纯 Swift POSIX loopback (`127.0.0.1`) HTTP/1.1 并发服务器
-- `app/Command/CommandRunner.swift`：本机命令执行引擎与 `CommandMCPService`（`127.0.0.1:18766/mcp`，Bearer 鉴权，仅暴露 `run_command`），进程内审批队列通过回调实时触发悬浮窗
+- `app/Command/CommandRunner.swift`：本机命令执行引擎与 `CommandMCPService`（`127.0.0.1:18766/mcp`，Bearer 鉴权，仅暴露 `host_run_command`），进程内审批队列通过回调实时触发悬浮窗
 - `app/Bridge/main.swift`：独立编译的 Foundation-only 原生桥接二进制 `Contents/MacOS/GeminiHelperBridge`
 - `app/Dock/GeminiAXDriver.swift`：进程内 macOS Accessibility 驱动，读取 Gemini `account_config` protobuf 与 plist Security-Scoped Bookmarks，实现零弹窗会话复用、建槽与桌面恢复、工具确认自动放行
 - `app/Dock/DockOrchestrator.swift`：任务编排状态机（会话池 2h 租约、每挂载最多保留 3 个空闲槽位、`.gemini-task/<id>/result.md` `DONE` 轮询与活跃自动延期、60s 健康巡检、自动续跑、`code == 14` 新会话重派、慢响应自动重启）

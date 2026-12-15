@@ -48,8 +48,8 @@ final class CommandRunner: @unchecked Sendable {
 
     static let toolsSchema: [[String: Any]] = [
         [
-            "name": "run_command",
-            "description": "在已授权项目目录内执行本机命令，默认需要用户审批。查询当前目录时可省略 command，默认执行 pwd；其他命令必须传 command。不使用 shell，返回真实退出码、stdout 和 stderr。",
+            "name": "host_run_command",
+            "description": "在宿主机的真实用户环境（不是 Gemini 沙箱）中执行本机命令，默认需要用户审批。适合 git、gh、访问 Keychain 凭据等需要本机登录态的命令；不要用 Gemini 自带的 run_command 代替。查询当前目录时可省略 command，默认执行 pwd。不使用 shell，返回真实退出码、stdout 和 stderr。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -58,7 +58,7 @@ final class CommandRunner: @unchecked Sendable {
                     "cwd": ["type": "string", "description": "项目目录或其子目录的绝对路径"],
                     "timeout_sec": ["type": "number", "description": "超时秒数，默认 120，最大 3600"],
                 ],
-                "required": ["command", "cwd"],
+                "required": ["cwd"],
             ],
             "annotations": ["readOnlyHint": false, "destructiveHint": true],
         ]
@@ -531,7 +531,7 @@ final class CommandRunner: @unchecked Sendable {
         guard var args = rawArgs as? [String: Any] else {
             return Self.rpcError(id: reqID, code: -32602, message: "arguments 必须是对象")
         }
-        guard name == "run_command" else {
+        guard name == "host_run_command" else {
             return Self.rpcError(id: reqID, code: -32601, message: "未知工具: \(name)")
         }
 

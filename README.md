@@ -6,7 +6,7 @@ Gemini 的本机命令协助与任务派发工具，纯 Swift 实现的 macOS �
 
 | 通道 | 端口 | 方向 | 工具 |
 | :--- | :--- | :--- | :--- |
-| **本机命令** | `127.0.0.1:18766/mcp` | Gemini App → 本机 | `run_command` |
+| **本机命令** | `127.0.0.1:18766/mcp` | Gemini App → 本机 | `host_run_command` |
 | **Claude 派活** | `127.0.0.1:18767/mcp` | Claude → Gemini App | `dispatch`、`followup`、`status` |
 
 ## 本机命令通道
@@ -28,7 +28,7 @@ Gemini 沙箱能力不够时，通过 Helper 在真实用户环境执行命令�
 | 字段 | 值 |
 | :--- | :--- |
 | 名称 | `gemini-helper` |
-| 命令 | `"/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelperBridge"` |
+| 命令 | `/Users/dengpeng/.local/share/gemini-helper/gemini-helper-bridge` |
 
 这是编译好的原生二进制，不是 Python 脚本。修改工具 schema 后需删除并重新注册连接器。
 
