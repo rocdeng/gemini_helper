@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Pure-Swift Streamable HTTP MCP server for external agent → Gemini.app (127.0.0.1:18767/mcp).
@@ -8,7 +9,7 @@ final class DockMCPService: @unchecked Sendable {
     static let toolsSchema: [[String: Any]] = [
         [
             "name": "dispatch",
-            "description": "向本机 Gemini.app 派发后台任务（零弹窗复用已预建的会话）。默认同步等待 result.md 写入 DONE 后返回结果；设 wait=false 可立即返回 task_id，避免长任务超时，之后用 wait_for_task 阻塞等待结果（不要只查一次 status 就结束）。任务书应只写目标、范围和边界，不要自行补充实现方案、升级问题等级或添加用户未要求的约束；处理已有审查结果时直接说'按审查结果修复'即可。",
+            "description": "向本机 Gemini.app 派发后台任务（零弹窗复用已预建的会话）。默认同步等待 result.md 写入 DONE 后返回结果；设 wait=false 可立即返回 task_id，避免长任务超时，之后用 wait_for_task 阻塞等待结果（不要只查一次 status 就结束）。任务书应原样转发用户的要求，不要改写、扩写、重新组织语言或添加用户未要求的约束；只写目标、范围和边界。处理已有审查结果时直接说'按审查结果修复'即可。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -306,6 +307,11 @@ final class DockMCPService: @unchecked Sendable {
                 "message": rec.message,
                 "exit_code": rec.exitCode as Any,
             ]
+            // 查询时也触发一次网络访问检查（处理可能未在"需要注意"状态的提示）
+            if rec.status == "running", !rec.convID.isEmpty {
+                _ = orchestrator.driver.convStatus(convID: rec.convID, allowToolConfirmation: true)
+            }
+
             // 任务完成时附带结果内容，便于轮询的客户端直接获取，无需再读文件。
             if rec.status == "done", let data = try? Data(contentsOf: URL(fileURLWithPath: rec.resultPath)),
                let content = String(data: data, encoding: .utf8), !content.isEmpty {
