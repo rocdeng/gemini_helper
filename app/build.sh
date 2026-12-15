@@ -37,6 +37,8 @@ if [[ ! -f "$ROOT/Resources/AppIcon.icns" ]]; then
   xcrun swift "$ROOT/generate_icon.swift" "$ROOT/Resources"
 fi
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+mkdir -p "$APP/Contents/Resources/skills/gemini-app"
+cp "$ROOT/Resources/skills/gemini-app/SKILL.md" "$APP/Contents/Resources/skills/gemini-app/SKILL.md"
 
 # 1. Compile pure-Swift unified main app (zero Python runtime dependency)
 APP_SOURCES=(
@@ -47,6 +49,7 @@ APP_SOURCES=(
   "$ROOT/Dock/GeminiAXDriver.swift"
   "$ROOT/Dock/DockOrchestrator.swift"
   "$ROOT/Dock/DockMCPService.swift"
+  "$ROOT/Dock/AgentIntegration.swift"
   "$ROOT/Dock/DockView.swift"
 )
 
@@ -129,6 +132,25 @@ if [[ -e "$INSTALL" ]]; then
 fi
 ditto "$APP" "$INSTALL"
 codesign --verify --deep --strict "$INSTALL"
+
+# Gemini 本地 MCP 使用固定包装脚本作为命令，重装 App 后路径不变
+WRAPPER_DIR="$HOME/.local/share/gemini-helper"
+WRAPPER="$WRAPPER_DIR/gemini-helper-bridge"
+mkdir -p "$WRAPPER_DIR"
+TMP_WRAPPER="$WRAPPER.tmp.$$"
+cat > "$TMP_WRAPPER" <<'WRAPPER_EOF'
+#!/bin/sh
+exec "/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelperBridge" "$@"
+WRAPPER_EOF
+chmod 755 "$TMP_WRAPPER"
+if ! cmp -s "$TMP_WRAPPER" "$WRAPPER"; then
+  mv "$TMP_WRAPPER" "$WRAPPER"
+else
+  rm -f "$TMP_WRAPPER"
+fi
+chmod 755 "$WRAPPER"
+
 printf '已安装：%s\n' "$INSTALL"
+printf 'Gemini 本地 MCP 命令：%s\n' "$WRAPPER"
 trap - EXIT
 rm -rf "$WORK"

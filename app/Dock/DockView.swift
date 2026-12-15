@@ -172,6 +172,64 @@ final class ClaudeDockController: ObservableObject {
         }
     }
 
+    func installAgent(_ target: AgentIntegrationTarget) {
+        if !isRunning {
+            start()
+        }
+        guard isRunning else {
+            showBanner("派活通道未启动，无法接入 \(target.title)", isError: true)
+            return
+        }
+        let endpoint = endpointURL
+        showBanner("正在接入 \(target.title)…", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let message = try AgentIntegration.install(target: target, endpoint: endpoint)
+                Task { @MainActor in
+                    self.showBanner(message, isError: false, autoDismissSec: 8)
+                }
+            } catch {
+                Task { @MainActor in
+                    self.showBanner("接入 \(target.title) 失败：\(error.localizedDescription)", isError: true)
+                }
+            }
+        }
+    }
+
+    func installAllDetectedAgents() {
+        if !isRunning { start() }
+        guard isRunning else {
+            showBanner("派活通道未启动，无法接入", isError: true)
+            return
+        }
+        let endpoint = endpointURL
+        let targets = AgentIntegrationTarget.allCases.filter { AgentIntegration.isInstalled($0) }
+        guard !targets.isEmpty else {
+            showBanner("未检测到 Claude Code、Kiro CLI 或 Codex", isError: true)
+            return
+        }
+        showBanner("正在接入 \(targets.map(\.title).joined(separator: "、"))…", isError: false)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var succeeded: [String] = []
+            var failed: [String] = []
+            for target in targets {
+                do {
+                    _ = try AgentIntegration.install(target: target, endpoint: endpoint)
+                    succeeded.append(target.title)
+                } catch {
+                    failed.append("\(target.title)：\(error.localizedDescription)")
+                }
+            }
+            Task { @MainActor in
+                if failed.isEmpty {
+                    self.showBanner("已接入 \(succeeded.joined(separator: "、"))。请重启对应 App 或新开会话。", isError: false, autoDismissSec: 8)
+                } else {
+                    self.showBanner("成功：\(succeeded.joined(separator: "、"))；失败：\(failed.joined(separator: "；"))", isError: true)
+                }
+            }
+        }
+    }
+
     func copyRegisterCommand(for agent: AgentKind) {
         let cmd: String
         switch agent {
@@ -377,18 +435,31 @@ struct ClaudeDockWorkspaceView: View {
                     .disabled(dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
 
                     Menu {
-                        Button("Claude Code") {
+                        Button("一键接入 Claude Code") {
+                            dock.installAgent(.claude)
+                        }
+                        Button("一键接入 Kiro CLI") {
+                            dock.installAgent(.kiro)
+                        }
+                        Button("一键接入 Codex") {
+                            dock.installAgent(.codex)
+                        }
+                        Button("一键接入全部已安装") {
+                            dock.installAllDetectedAgents()
+                        }
+                        Divider()
+                        Button("复制 Claude Code 命令") {
                             dock.copyRegisterCommand(for: .claude)
                         }
-                        Button("Kiro CLI") {
+                        Button("复制 Kiro CLI 命令") {
                             dock.copyRegisterCommand(for: .kiro)
                         }
                     } label: {
-                        Label(dock.justCopiedEndpoint ? "已复制接入命令" : "复制接入命令", systemImage: dock.justCopiedEndpoint ? "checkmark" : "terminal")
+                        Label(dock.justCopiedEndpoint ? "已复制接入命令" : "一键接入", systemImage: dock.justCopiedEndpoint ? "checkmark" : "bolt.horizontal.circle")
                             .font(.caption.weight(.medium))
                     }
                     .liquidGlassButton()
-                    .help("复制 Agent 的 MCP 接入命令（端口 18767）")
+                    .help("写入 MCP 配置并安装 gemini-app Skill（修改前自动备份）")
                 }
             }
             .padding(.horizontal, 14)
@@ -571,7 +642,7 @@ struct ClaudeDockWorkspaceView: View {
                             Text("等待 Claude 派发任务")
                                 .font(.headline)
                                 .foregroundStyle(.secondary)
-                            Text("首次使用请在上方为目标父目录点击「预建 1 会话」，随后点击「复制接入命令」注册到 Claude Code 或 Kiro CLI")
+                            Text("点击右上角「一键接入」写入 MCP 配置并安装 Skill；没有空闲会话时会自动创建")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                                 .multilineTextAlignment(.center)
