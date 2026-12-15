@@ -5,8 +5,8 @@ import SwiftUI
 typealias PendingCommand = PendingCommandRequest
 
 struct CommandLog: Identifiable {
-    private static let highRiskCommands = PendingCommandRequest.highRiskCommands
-    private static let searchPaths = CommandRunner.searchPaths
+    private static let alwaysAllowBlockedCommands = PendingCommandRequest.alwaysAllowBlockedCommands
+    private static var searchPaths: [String] { CommandRunner.searchPaths }
 
     let id: String
     let date: Date
@@ -59,7 +59,7 @@ struct CommandLog: Identifiable {
     }
     var canAlwaysAllow: Bool {
         guard let exec = resolvedExecutable, resolvedCwd != nil else { return false }
-        return !Self.highRiskCommands.contains(URL(fileURLWithPath: exec).lastPathComponent)
+        return !Self.alwaysAllowBlockedCommands.contains(URL(fileURLWithPath: exec).lastPathComponent)
     }
     var approval: String? {
         if let value = arguments["approval"] as? String { return value }
@@ -750,6 +750,7 @@ struct StatusPill: View {
             Text(text)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(coloredText ? tint : .primary.opacity(0.86))
+                .lineLimit(1)
             if let icon {
                 Image(systemName: icon)
                     .font(.caption2.weight(.semibold))
@@ -757,7 +758,7 @@ struct StatusPill: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 4.5)
+        .frame(height: 24)
         .liquidGlassCapsule()
     }
 }
@@ -890,16 +891,20 @@ struct RootView: View {
 
             VStack(alignment: .leading, spacing: 14) {
                 // Top Liquid Glass Header Bar
-                HStack(spacing: 12) {
+                HStack(alignment: .center, spacing: 12) {
                     GeminiAppEmblem(size: 36, isRunning: controller.isRunning || claudeDock.isRunning)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
+                        HStack(alignment: .center, spacing: 8) {
                             Text("Gemini Helper")
                                 .font(.title3.weight(.semibold))
+                                .lineLimit(1)
                             Button {
                                 if controller.activeTab == .command {
-                                    let command = "\"/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelperBridge\""
+                                    let wrapper = PrivateStorage.defaultStateDir.appendingPathComponent("gemini-helper-bridge").path
+                                    let command = FileManager.default.isExecutableFile(atPath: wrapper)
+                                        ? wrapper
+                                        : "\"/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelperBridge\""
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(command, forType: .string)
                                     controller.showCopyToast = true
@@ -917,15 +922,21 @@ struct RootView: View {
                             .buttonStyle(.plain)
                             .help(controller.activeTab == .command ? "点击复制 Gemini 本地 MCP 连接器命令" : "")
                         }
-                        HStack(spacing: 4) {
+                        .frame(height: 26, alignment: .center)
+
+                        HStack(alignment: .center, spacing: 4) {
                             Circle()
                                 .fill((controller.activeTab == .command ? controller.connectionStatus == .connected : claudeDock.isRunning) ? Color.green : Color.secondary)
                                 .frame(width: 6, height: 6)
                             Text(controller.activeTab == .command ? controller.connectionStatus.label : claudeDock.endpointURL)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
+                        .frame(height: 16, alignment: .center)
                     }
+                    .frame(height: 44, alignment: .center)
 
                     Spacer()
 
@@ -980,6 +991,7 @@ struct RootView: View {
                         .help("查看双向通道实时日志")
                     }
                 }
+                .frame(height: 44, alignment: .center)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .liquidGlassPanel(cornerRadius: 20)
@@ -988,19 +1000,6 @@ struct RootView: View {
                     commandWorkspace
                 } else {
                     ClaudeDockWorkspaceView(dock: claudeDock)
-                }
-
-                if controller.activeTab == .command && !controller.logWarning.isEmpty {
-                    HStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                        Text(controller.logWarning)
-                            .font(.caption)
-                            .foregroundStyle(.primary)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .liquidGlassCapsule(tint: .orange.opacity(0.25))
                 }
 
                 if controller.activeTab == .command && !controller.logWarning.isEmpty {
@@ -1605,6 +1604,11 @@ struct MCPLogView: View {
         if text.contains("WARN") || text.contains("403") {
             return .orange
         }
+        if text.contains("[操作]") {
+            return colorScheme == .dark
+                ? Color(red: 0.82, green: 0.62, blue: 1.0)
+                : Color(red: 0.44, green: 0.16, blue: 0.72)
+        }
         if text.contains("[bridge]") || text.contains("[dock]") {
             return colorScheme == .dark ? Color(red: 0.56, green: 0.80, blue: 1.0) : Color(red: 0.12, green: 0.42, blue: 0.78)
         }
@@ -1695,7 +1699,7 @@ struct MCPLogView: View {
                                 LazyVStack(alignment: .leading, spacing: 3) {
                                     ForEach(logController.entries) { entry in
                                         Text(entry.text)
-                                            .font(.system(size: 12, design: .monospaced))
+                                            .font(.system(size: 12, weight: entry.text.contains("[操作]") ? .semibold : .regular, design: .monospaced))
                                             .foregroundStyle(lineColor(for: entry.text))
                                             .textSelection(.enabled)
                                             .frame(maxWidth: .infinity, alignment: .leading)

@@ -16,7 +16,7 @@ final class DockMCPService: @unchecked Sendable {
                     "dir": ["type": "string", "description": "项目目录绝对路径（须在 Gemini 已关联文件夹下）"],
                     "brief": ["type": "string", "description": "完整、自包含的任务书 Markdown 文本"],
                     "timeout_min": ["type": "number", "description": "基础超时分钟数，默认 15，最大 240"],
-                    "wait": ["type": "boolean", "description": "是否同步等待完成，默认 true；设为 false 时立即返回 task_id，用 status 轮询结果"],
+                    "wait": ["type": "boolean", "description": "是否同步等待完成，默认 true；设为 false 时立即返回 task_id，之后用 wait_for_task 阻塞等待结果"],
                 ],
                 "required": ["dir", "brief"],
             ],
@@ -31,7 +31,7 @@ final class DockMCPService: @unchecked Sendable {
                     "task_id": ["type": "string", "description": "上一次 dispatch 或 followup 返回的 task_id"],
                     "brief": ["type": "string", "description": "本次追问的说明文本"],
                     "timeout_min": ["type": "number", "description": "基础超时分钟数，默认 15，最大 240"],
-                    "wait": ["type": "boolean", "description": "是否同步等待完成，默认 true；设为 false 时立即返回 task_id，用 status 轮询结果"],
+                    "wait": ["type": "boolean", "description": "是否同步等待完成，默认 true；设为 false 时立即返回 task_id，之后用 wait_for_task 阻塞等待结果"],
                 ],
                 "required": ["task_id", "brief"],
             ],
@@ -104,6 +104,10 @@ final class DockMCPService: @unchecked Sendable {
             guard req.method == "POST" else {
                 return LocalHTTPResponse(statusCode: 405, headers: ["Allow": "POST, DELETE"], body: Data())
             }
+            let contentType = req.header("content-type")?.lowercased() ?? ""
+            guard contentType.contains("application/json") else {
+                return .empty(statusCode: 415)
+            }
             guard let json = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any] else {
                 return .json(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "Invalid JSON"]])
             }
@@ -117,6 +121,7 @@ final class DockMCPService: @unchecked Sendable {
         }
         try http.start()
         server = http
+        orchestrator.startRecoveryMonitor()
         PrivateStorage.logMCP(
             component: "dock",
             message: "派活 MCP 服务已启动 url=http://127.0.0.1:\(http.boundPort)/mcp",
@@ -224,66 +229,25 @@ final class DockMCPService: @unchecked Sendable {
             return formatOutcome(outcome)
         }
 
-        // 异步：先创建追问任务记录，立即返回新 task_id；后台执行，客户端用 status 轮询。
-        guard let prev = orchestrator.task(byID: taskID) else {
-            return toolResult(["ok": false, "error": "未找到历史任务 \(taskID)"], isError: true)
+        // 异步：委托 orchestrator 统一创建追问任务记录，立即返回新 task_id。
+        let prepared = orchestrator.prepareFollowupTask(taskID: taskID, brief: brief)
+        guard prepared.ok, let record = prepared.record else {
+            return toolResult(["ok": false, "error": prepared.message], isError: true)
         }
-        guard !prev.convID.isEmpty else {
-            return toolResult(["ok": false, "error": "历史任务 \(taskID) 未记录 conv_id，无法同会话追问"], isError: true)
-        }
-        let trimmedBrief = brief.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedBrief.isEmpty, trimmedBrief.utf8.count <= DockOrchestrator.maxBriefBytes else {
-            return toolResult(["ok": false, "error": "追问内容为空或超过 1MB"], isError: true)
-        }
-
-        let newTaskID = DockOrchestrator.generateTaskID()
-        let taskDir = URL(fileURLWithPath: prev.dir, isDirectory: true)
-            .appendingPathComponent(".gemini-task", isDirectory: true)
-            .appendingPathComponent(newTaskID, isDirectory: true)
-        let briefURL = taskDir.appendingPathComponent("brief.md")
-        let resultURL = taskDir.appendingPathComponent("result.md")
-
-        do {
-            try FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
-            try trimmedBrief.write(to: briefURL, atomically: true, encoding: .utf8)
-        } catch {
-            return toolResult(["ok": false, "error": "写入追问任务书失败：\(error.localizedDescription)"], isError: true)
-        }
-
-        let record = DockTaskRecord(
-            taskID: newTaskID,
-            dir: prev.dir,
-            mountDir: prev.mountDir,
-            convID: prev.convID,
-            status: "running",
-            exitCode: nil,
-            message: "正在向原会话追问…",
-            dispatchMode: "followup",
-            briefPath: briefURL.path,
-            resultPath: resultURL.path,
-            startedAt: Date().timeIntervalSince1970,
-            updatedAt: Date().timeIntervalSince1970,
-            finishedAt: nil,
-            continueCount: 0,
-            autoContinueTotal: 0,
-            isFollowup: true,
-            resultPreview: nil
-        )
-        orchestrator.upsertTaskForAsync(record)
-
+        let newTaskID = record.taskID
         DispatchQueue.global(qos: .userInitiated).async {
             _ = self.orchestrator.followup(taskID: taskID, brief: brief, timeoutMin: timeoutMin, existingTaskID: newTaskID)
         }
 
         return toolResult([
             "ok": true,
-            "task_id": newTaskID,
-            "status": "running",
-            "dir": prev.dir,
-            "mount_dir": prev.mountDir,
-            "conv_id": prev.convID,
-            "result_path": resultURL.path,
-            "message": "正在向原会话追问…",
+            "task_id": record.taskID,
+            "status": record.status,
+            "dir": record.dir,
+            "mount_dir": record.mountDir,
+            "conv_id": record.convID,
+            "result_path": record.resultPath,
+            "message": record.message,
             "wait": false,
         ], isError: false)
     }
@@ -307,9 +271,9 @@ final class DockMCPService: @unchecked Sendable {
                 "message": rec.message,
                 "exit_code": rec.exitCode as Any,
             ]
-            // 查询时也触发一次网络访问检查（处理可能未在"需要注意"状态的提示）
+            // 查询时也触发一次受 axLock 保护的状态与提示检查
             if rec.status == "running", !rec.convID.isEmpty {
-                _ = orchestrator.driver.convStatus(convID: rec.convID, allowToolConfirmation: true)
+                _ = orchestrator.checkRunningTaskStatus(convID: rec.convID)
             }
 
             // 任务完成时附带结果内容，便于轮询的客户端直接获取，无需再读文件。
@@ -357,6 +321,7 @@ final class DockMCPService: @unchecked Sendable {
         let deadline = Date().addingTimeInterval(timeout)
 
         while true {
+            let gen = orchestrator.currentTaskChangeGeneration()
             guard let rec = orchestrator.task(byID: tid) else {
                 return toolResult(["ok": false, "error": "未找到任务 \(tid)"], isError: true)
             }
@@ -398,7 +363,7 @@ final class DockMCPService: @unchecked Sendable {
                 payload["message"] = "任务仍在执行。请再次调用 wait_for_task 继续等待，不要结束任务让用户手动查询。"
                 return toolResult(payload, isError: false)
             }
-            Thread.sleep(forTimeInterval: 1.0)
+            _ = orchestrator.waitForTaskChange(since: gen, until: deadline)
         }
     }
 

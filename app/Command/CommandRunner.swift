@@ -5,6 +5,12 @@ struct PendingCommandRequest: Codable, Sendable {
     static let highRiskCommands: Set<String> = [
         "rm", "rmdir", "shred", "sudo", "su", "dd", "diskutil", "mkfs", "shutdown", "reboot",
     ]
+    static let interpreterCommands: Set<String> = [
+        "sh", "bash", "zsh", "dash", "fish",
+        "python", "python3", "node", "ruby", "perl", "php", "swift",
+        "osascript", "env", "xargs",
+    ]
+    static let alwaysAllowBlockedCommands: Set<String> = highRiskCommands.union(interpreterCommands)
 
     let job_id: String
     let command: String
@@ -16,8 +22,11 @@ struct PendingCommandRequest: Codable, Sendable {
     var fullCommand: String { ([command] + args).joined(separator: " ") }
     var program: String { executable ?? URL(fileURLWithPath: command).lastPathComponent }
     var programName: String { URL(fileURLWithPath: program).lastPathComponent }
-    var canAlwaysAllow: Bool { can_always_allow ?? true }
-    var isHighRisk: Bool { can_always_allow == false || Self.highRiskCommands.contains(programName) }
+    var canAlwaysAllow: Bool {
+        if can_always_allow == false { return false }
+        return !Self.alwaysAllowBlockedCommands.contains(programName)
+    }
+    var isHighRisk: Bool { Self.highRiskCommands.contains(programName) }
 }
 
 enum CommandToolError: Error, LocalizedError {
@@ -37,14 +46,17 @@ final class CommandRunner: @unchecked Sendable {
     static let defaultTimeoutSec: Double = 120
     static let maxTimeoutSec: Double = 3600
     static let approvalTimeoutSec: Double = 300
-    static let searchPaths = [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ]
+    static var searchPaths: [String] {
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin").path,
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ]
+    }
 
     static let toolsSchema: [[String: Any]] = [
         [
@@ -148,7 +160,7 @@ final class CommandRunner: @unchecked Sendable {
 
     func isCommandAllowed(cwd: String, executable: String) -> Bool {
         let name = URL(fileURLWithPath: executable).lastPathComponent
-        if PendingCommandRequest.highRiskCommands.contains(name) {
+        if PendingCommandRequest.alwaysAllowBlockedCommands.contains(name) {
             return false
         }
         let permURL = stateDir.appendingPathComponent("permissions.json")
@@ -165,7 +177,7 @@ final class CommandRunner: @unchecked Sendable {
 
     func saveCommandPermission(cwd: String, executable: String) {
         let name = URL(fileURLWithPath: executable).lastPathComponent
-        if PendingCommandRequest.highRiskCommands.contains(name) {
+        if PendingCommandRequest.alwaysAllowBlockedCommands.contains(name) {
             return
         }
         let permURL = stateDir.appendingPathComponent("permissions.json")
@@ -198,7 +210,7 @@ final class CommandRunner: @unchecked Sendable {
     private func approveCommand(command: String, executable: String, args: [String], cwd: String) throws -> String {
         let jobID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
         let programName = URL(fileURLWithPath: executable).lastPathComponent
-        let canAlways = !PendingCommandRequest.highRiskCommands.contains(programName)
+        let canAlways = !PendingCommandRequest.alwaysAllowBlockedCommands.contains(programName)
 
         return try approvalSerialQueue.sync {
             decisionLock.lock()
@@ -507,11 +519,12 @@ final class CommandRunner: @unchecked Sendable {
         }
         let method = req["method"] as? String ?? ""
         if method == "initialize" {
+            let requestedVersion = params["protocolVersion"] as? String ?? "2024-11-05"
             return [
                 "jsonrpc": "2.0",
                 "id": reqID,
                 "result": [
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": requestedVersion,
                     "capabilities": ["tools": [:]],
                     "serverInfo": ["name": "gemini-helper", "version": "0.4.0"],
                 ],
@@ -606,6 +619,10 @@ final class CommandMCPService: @unchecked Sendable {
             guard req.method == "POST", req.path == "/mcp", req.header("authorization") == expectedAuth else {
                 PrivateStorage.logMCP(component: "server", message: "WARN 拒绝未授权 HTTP 请求 method=\(req.method) path=\(req.path)", stateDir: dirRef)
                 return .empty(statusCode: 403)
+            }
+            let contentType = req.header("content-type")?.lowercased() ?? ""
+            guard contentType.contains("application/json") else {
+                return .empty(statusCode: 415)
             }
             guard let json = try? JSONSerialization.jsonObject(with: req.body) as? [String: Any] else {
                 PrivateStorage.logMCP(component: "server", message: "ERROR JSON 解析失败", stateDir: dirRef)

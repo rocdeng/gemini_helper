@@ -357,12 +357,9 @@ final class GeminiAXDriver: @unchecked Sendable {
             || t.contains("access the internet") || t.contains("下载或共享数据")
     }
 
-    /// 网络访问确认卡上的允许按钮。
+    /// 网络访问确认卡上的允许按钮（与工具确认按钮保持一致的精确前缀匹配，避免误点）。
     static func isNetworkAllowButton(title: String, desc: String) -> Bool {
-        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let d = desc.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // 宽松匹配：包含"允许"或"allow"即可（可能带快捷键提示）
-        return t.contains("允许") || d.contains("允许") || t.contains("allow") || d.contains("allow")
+        isAllowConfirmationButton(id: "", title: title, desc: desc)
     }
 
     static func isAllowConfirmationButton(id: String, title: String, desc: String) -> Bool {
@@ -491,7 +488,7 @@ final class GeminiAXDriver: @unchecked Sendable {
         // 给 Gemini 一点时间把全局 MCP 连接器加载进新会话，再发送第一条提示
         Thread.sleep(forTimeInterval: 2.0)
         let sessionTitle = (title?.isEmpty == false ? title! : "[GH] \(URL(fileURLWithPath: bestRoot).lastPathComponent)")
-        let initPrompt = "\(sessionTitle)\n初始化后台可复用会话（mount=\(bestRoot)），后续任务结果将写入 .gemini-task/<task_id>/result.md。请只回复 OK，不要修改任何文件。"
+        let initPrompt = "@gemini_helper \(sessionTitle)\n初始化后台可复用会话（mount=\(bestRoot)），后续任务结果将写入 .gemini-task/<task_id>/result.md。请只回复 OK，不要修改任何文件。"
         let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
         if !sent.ok {
             return AXDriverResult(ok: false, code: 14, error: sent.error ?? "初始化会话发送失败", mountDir: bestRoot, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
@@ -517,19 +514,24 @@ final class GeminiAXDriver: @unchecked Sendable {
                 return !hasStop && taReady
             }
         }
+        if !newConvId.isEmpty {
+            PrivateStorage.logMCP(component: "dock", message: "[操作] 新建会话 conv=\(newConvId) mount=\(bestRoot) title=\(sessionTitle)", stateDir: PrivateStorage.defaultStateDir)
+        }
         if let title, !title.isEmpty, !newConvId.isEmpty {
             // 如果 Gemini 自动标题已经等于目标标题，就不再多做一次重命名
             let currentDesc = getMainWindow(axApp)
                 .flatMap { listSidebarConversations($0).first(where: { $0.id == newConvId })?.desc } ?? ""
             if currentDesc.contains(title) {
-                PrivateStorage.logMCP(component: "dock", message: "会话自动标题已匹配：\(title)", stateDir: PrivateStorage.defaultStateDir)
+                PrivateStorage.logMCP(component: "dock", message: "[操作] 会话标题已匹配 conv=\(newConvId) title=\(title)", stateDir: PrivateStorage.defaultStateDir)
             } else {
                 var renamed = renameConversation(convID: newConvId, title: title)
                 if !renamed.ok {
                     Thread.sleep(forTimeInterval: 0.5)
                     renamed = renameConversation(convID: newConvId, title: title)
                 }
-                if !renamed.ok {
+                if renamed.ok {
+                    PrivateStorage.logMCP(component: "dock", message: "[操作] 重命名会话 conv=\(newConvId) title=\(title)", stateDir: PrivateStorage.defaultStateDir)
+                } else {
                     PrivateStorage.logMCP(component: "dock", message: "WARN 会话 \(newConvId) 重命名失败（已重试一次）：\(renamed.error)，继续使用", stateDir: PrivateStorage.defaultStateDir)
                 }
             }
@@ -930,9 +932,8 @@ final class GeminiAXDriver: @unchecked Sendable {
             }
         }
 
-        // 网络访问提示可能出现在任何状态（不只"需要注意"），只查 Gemini 主窗口
-        if toolAllowed == nil, let app = getGeminiApp() {
-            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        // 网络访问提示可能出现在任何状态（不只"需要注意"），仅在允许自动确认时检查主窗口
+        if allowToolConfirmation && toolAllowed == nil {
             if let mw = getMainWindow(axApp), performAllowNetworkAccess(mw) {
                 toolAllowed = "network_access"
             }
@@ -2131,7 +2132,18 @@ final class GeminiAXDriver: @unchecked Sendable {
         if skipPostWait {
             usleep(Self.skipPostWaitSettleUs)
             if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) { backupSkipped = true }
-            _ = verifySubmitted(timeout: Self.skipPostWaitQuickVerifySec)
+            var submitted = verifySubmitted(timeout: Self.skipPostWaitQuickVerifySec)
+            if !submitted {
+                if let wRetry = getMainWindow(axApp),
+                   let sbRetry = axFind(wRetry, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }),
+                   (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
+                    axPress(sbRetry)
+                }
+                submitted = verifySubmitted(timeout: Self.submitVerifyHalfTimeoutSec)
+            }
+            guard submitted else {
+                return (false, backupSkipped, "后台点击发送按钮后未确认发出，输入框仍非空")
+            }
             return (true, backupSkipped, nil)
         }
 
@@ -2165,6 +2177,15 @@ final class GeminiAXDriver: @unchecked Sendable {
             backupSkipped = true
         }
         return (true, backupSkipped, nil)
+    }
+
+    /// 只检查当前主窗口里的网络/工具确认提示，不滚动侧边栏、不切换会话。
+    func allowPendingPromptsInMainWindow() -> String? {
+        guard let app = getGeminiApp() else { return nil }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        guard let mw = getMainWindow(axApp) else { return nil }
+        if performAllowNetworkAccess(mw) { return "network_access" }
+        return performAllowToolConfirmation(mw)
     }
 
     /// 打印 AX 树（调试用），写入 mcp.log。
@@ -2213,13 +2234,14 @@ final class GeminiAXDriver: @unchecked Sendable {
     func performAllowNetworkAccess(_ window: AXUIElement) -> Bool {
         var titles: [AXUIElement] = []
         axFindAll(window, maxDepth: 18, pred: { el in
-            // 提示标题可能是 AXGroup / AXStaticText / AXTextArea，不能限制角色
+            let role = axString(el, kAXRoleAttribute)
+            guard role == "AXStaticText" || role == "AXHeading" || role == "AXGroup" else { return false }
             return [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains {
                 Self.isNetworkAccessPrompt(axString(el, $0))
             }
         }, out: &titles)
 
-        guard let title = titles.first else { return false }
+        guard titles.count == 1, let title = titles.first else { return false }
 
         var container = axParent(title)
         for _ in 0..<3 {
@@ -2240,7 +2262,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             guard buttons.count <= 1 else { return false }
             if let button = buttons.first {
                 let pressed = axPress(button) == .success
-                PrivateStorage.logMCP(component: "dock", message: "网络访问提示：点击允许按钮 \(pressed ? "成功" : "失败")", stateDir: PrivateStorage.defaultStateDir)
+                PrivateStorage.logMCP(component: "dock", message: pressed ? "[操作] 自动允许网络访问" : "WARN 网络访问提示：点击允许按钮失败", stateDir: PrivateStorage.defaultStateDir)
                 return pressed
             }
             container = axParent(card)

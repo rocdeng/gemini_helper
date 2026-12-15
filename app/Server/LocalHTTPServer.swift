@@ -49,6 +49,7 @@ struct LocalHTTPResponse {
         case 404: return "Not Found"
         case 405: return "Method Not Allowed"
         case 413: return "Payload Too Large"
+        case 415: return "Unsupported Media Type"
         case 500: return "Internal Server Error"
         default: return "OK"
         }
@@ -180,15 +181,44 @@ final class LocalHTTPServer: @unchecked Sendable {
             }
             var yes: Int32 = 1
             _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+            var rcvTimeout = timeval(tv_sec: 15, tv_usec: 0)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, socklen_t(MemoryLayout<timeval>.size))
+            var sndTimeout = timeval(tv_sec: 30, tv_usec: 0)
+            _ = setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
             workerQueue.async { [weak self] in
                 self?.handleConnection(clientFD: clientFD)
             }
         }
     }
 
+    static func isAllowedLoopbackHost(_ rawHost: String?) -> Bool {
+        guard let rawHost else { return true }
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return false }
+        if host.hasPrefix("[::1]") {
+            let rest = host.dropFirst(5)
+            return rest.isEmpty || (rest.hasPrefix(":") && UInt16(rest.dropFirst()) != nil)
+        }
+        let parts = host.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let hostname = String(parts[0])
+        guard hostname == "127.0.0.1" || hostname == "localhost" else { return false }
+        if parts.count == 2 {
+            return UInt16(parts[1]) != nil
+        }
+        return true
+    }
+
     private func handleConnection(clientFD: Int32) {
         defer { close(clientFD) }
         guard let request = readRequest(clientFD: clientFD) else {
+            return
+        }
+        if !Self.isAllowedLoopbackHost(request.header("host")) {
+            writeResponse(.empty(statusCode: 403), to: clientFD)
+            return
+        }
+        if let origin = request.header("origin"), !origin.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            writeResponse(.empty(statusCode: 403), to: clientFD)
             return
         }
         let response = handler(request)
@@ -237,13 +267,22 @@ final class LocalHTTPServer: @unchecked Sendable {
             headers[key] = val
         }
 
+        let initialBody = buffer.subdata(in: delimiterRange.upperBound..<buffer.endIndex)
+        let transferEncoding = headers["transfer-encoding"]?.lowercased() ?? ""
+        if transferEncoding.contains("chunked") {
+            guard let decoded = readChunkedBody(clientFD: clientFD, initial: initialBody) else {
+                return nil
+            }
+            return LocalHTTPRequest(method: method, path: path, headers: headers, body: decoded)
+        }
+
         let contentLength = Int(headers["content-length"] ?? "0") ?? 0
         if contentLength < 0 || contentLength > maxBodyBytes {
             writeResponse(.empty(statusCode: 413), to: clientFD)
             return nil
         }
 
-        var body = buffer.subdata(in: delimiterRange.upperBound..<buffer.endIndex)
+        var body = initialBody
         while body.count < contentLength {
             let needed = min(chunk.count, contentLength - body.count)
             let n = recv(clientFD, &chunk, needed, 0)
@@ -258,6 +297,57 @@ final class LocalHTTPServer: @unchecked Sendable {
             body = body.subdata(in: 0..<contentLength)
         }
         return LocalHTTPRequest(method: method, path: path, headers: headers, body: body)
+    }
+
+    private func readChunkedBody(clientFD: Int32, initial: Data) -> Data? {
+        var raw = initial
+        var decoded = Data()
+        var buf = [UInt8](repeating: 0, count: 8192)
+        let crlf = Data("\r\n".utf8)
+
+        func readMore() -> Bool {
+            while true {
+                let n = recv(clientFD, &buf, buf.count, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                raw.append(contentsOf: buf[0..<n])
+                return true
+            }
+        }
+
+        while true {
+            while raw.range(of: crlf) == nil {
+                if raw.count > 16_384 { writeResponse(.empty(statusCode: 400), to: clientFD); return nil }
+                if !readMore() { return nil }
+            }
+            guard let lineEnd = raw.range(of: crlf) else { return nil }
+            let sizeLineData = raw.subdata(in: raw.startIndex..<lineEnd.lowerBound)
+            raw.removeSubrange(raw.startIndex..<lineEnd.upperBound)
+            guard let sizeLine = String(data: sizeLineData, encoding: .utf8) else {
+                writeResponse(.empty(statusCode: 400), to: clientFD)
+                return nil
+            }
+            let hexPart = sizeLine.split(separator: ";", maxSplits: 1).first.map { String($0).trimmingCharacters(in: .whitespaces) } ?? ""
+            guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
+                writeResponse(.empty(statusCode: 400), to: clientFD)
+                return nil
+            }
+            if chunkSize == 0 {
+                return decoded
+            }
+            if decoded.count + chunkSize > maxBodyBytes {
+                writeResponse(.empty(statusCode: 413), to: clientFD)
+                return nil
+            }
+            while raw.count < chunkSize + 2 {
+                if !readMore() { return nil }
+            }
+            decoded.append(raw.subdata(in: raw.startIndex..<raw.index(raw.startIndex, offsetBy: chunkSize)))
+            raw.removeSubrange(raw.startIndex..<raw.index(raw.startIndex, offsetBy: chunkSize + 2))
+        }
     }
 
     private func writeResponse(_ response: LocalHTTPResponse, to clientFD: Int32) {

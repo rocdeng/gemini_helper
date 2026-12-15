@@ -110,7 +110,8 @@ final class DockOrchestrator: @unchecked Sendable {
     static let extendActiveWindowSec: TimeInterval = 600.0
     static let extendStepSec: TimeInterval = 1800.0
     static let maxTimeoutMultiplier: Double = 3.0
-    static let convStatusIntervalSec: TimeInterval = 60.0
+    static let convStatusIntervalSec: TimeInterval = 30.0
+    static let promptCheckIntervalSec: TimeInterval = 10.0
     static let pollSleepSec: TimeInterval = 2.0
     static let slowConvStatusWindow = 5
     static let slowConvStatusMedianSec: Double = 15.0
@@ -125,6 +126,8 @@ final class DockOrchestrator: @unchecked Sendable {
 
     private let axLock = AXOperationLock()
     private let dataLock = NSLock()
+    private let taskChangedCond = NSCondition()
+    private var taskChangeGeneration: UInt64 = 0
     private var tasks: [String: DockTaskRecord] = [:]
     private var cancelledTasks: Set<String> = []
     private var convStatusLatencies: [Double] = []
@@ -438,7 +441,37 @@ final class DockOrchestrator: @unchecked Sendable {
         if let data = try? JSONEncoder().encode(trimmed) {
             try? PrivateStorage.writePrivateData(data, to: tasksURL)
         }
+        taskChangedCond.lock()
+        taskChangeGeneration &+= 1
+        taskChangedCond.broadcast()
+        taskChangedCond.unlock()
         onTasksChanged?(trimmed)
+    }
+
+    /// 等待任意任务状态变化或到达超时时间，避免 wait_for_task 忙等。
+    func waitForTaskChange(since generation: UInt64, until deadline: Date) -> UInt64 {
+        taskChangedCond.lock()
+        defer { taskChangedCond.unlock() }
+        while taskChangeGeneration == generation && Date() < deadline {
+            if !taskChangedCond.wait(until: deadline) {
+                break
+            }
+        }
+        return taskChangeGeneration
+    }
+
+    func currentTaskChangeGeneration() -> UInt64 {
+        taskChangedCond.lock()
+        defer { taskChangedCond.unlock() }
+        return taskChangeGeneration
+    }
+
+    /// 供 MCP status 端点安全触发一次受 axLock 保护的会话状态与提示检查。
+    @discardableResult
+    func checkRunningTaskStatus(convID: String) -> AXDriverResult {
+        axLock.withLock(highPriority: false) {
+            driver.convStatus(convID: convID, allowToolConfirmation: true)
+        }
     }
 
     /// 供异步派发/追问预先写入任务记录。
@@ -454,6 +487,79 @@ final class DockOrchestrator: @unchecked Sendable {
             tasks[item.taskID] = item
         }
         dataLock.unlock()
+    }
+
+    private var recoveryMonitorStarted = false
+
+    /// App/服务重启后，接管仍处于 running 的已加载任务，继续检查结果并自动放行提示。
+    func startRecoveryMonitor() {
+        dataLock.lock()
+        if recoveryMonitorStarted {
+            dataLock.unlock()
+            return
+        }
+        recoveryMonitorStarted = true
+        dataLock.unlock()
+
+        let recovered = listTasks().filter { $0.status == "running" }.map(\.taskID)
+        guard !recovered.isEmpty else { return }
+        PrivateStorage.logMCP(component: "dock", message: "[操作] 恢复监控 \(recovered.count) 个运行中任务", stateDir: logDir)
+        let maxRecoveryAgeSec = Self.maxTimeoutMin * 60.0
+        Thread.detachNewThread { [weak self] in
+            var remaining = Set(recovered)
+            while !remaining.isEmpty {
+                guard let self else { return }
+                let now = Date().timeIntervalSince1970
+                for taskID in remaining {
+                    guard let rec = self.task(byID: taskID) else {
+                        remaining.remove(taskID)
+                        continue
+                    }
+                    if rec.status != "running" {
+                        remaining.remove(taskID)
+                        continue
+                    }
+                    if let data = try? Data(contentsOf: URL(fileURLWithPath: rec.resultPath)),
+                       let content = String(data: data, encoding: .utf8),
+                       Self.resultHasDoneMarker(content) {
+                        var updated = rec
+                        updated.status = "done"
+                        updated.exitCode = 0
+                        updated.message = "任务已完成（恢复监控）"
+                        updated.updatedAt = now
+                        updated.finishedAt = now
+                        updated.resultPreview = String(Self.trimResultContent(content).prefix(4000))
+                        self.upsertTask(updated)
+                        if !rec.convID.isEmpty, !rec.mountDir.isEmpty {
+                            self.releaseConv(mountDir: rec.mountDir, convID: rec.convID, taskID: taskID)
+                        }
+                        PrivateStorage.logMCP(component: "dock", message: "[操作] 恢复监控确认任务完成 task=\(taskID)", stateDir: self.logDir)
+                        remaining.remove(taskID)
+                        continue
+                    }
+                    if now - rec.startedAt >= maxRecoveryAgeSec {
+                        var updated = rec
+                        updated.status = "timeout"
+                        updated.exitCode = 124
+                        updated.message = "恢复监控超时（未检测到 DONE）"
+                        updated.updatedAt = now
+                        updated.finishedAt = now
+                        self.upsertTask(updated)
+                        if !rec.convID.isEmpty, !rec.mountDir.isEmpty {
+                            self.releaseConv(mountDir: rec.mountDir, convID: rec.convID, taskID: taskID)
+                        }
+                        PrivateStorage.logMCP(component: "dock", message: "WARN 恢复监控任务超时 task=\(taskID)", stateDir: self.logDir)
+                        remaining.remove(taskID)
+                        continue
+                    }
+                    // 只检查当前窗口的提示，避免每 5 秒滚动侧边栏
+                    _ = self.axLock.withLock(highPriority: false) {
+                        self.driver.allowPendingPromptsInMainWindow()
+                    }
+                }
+                Thread.sleep(forTimeInterval: 5.0)
+            }
+        }
     }
 
     // MARK: - Prepare Pool
@@ -627,37 +733,99 @@ final class DockOrchestrator: @unchecked Sendable {
         return (true, taskID, "已创建任务，正在派发")
     }
 
-    /// 派发前保证该挂载目录至少有一个空闲会话；没有则自动建 1 个。
+    /// 创建追问任务记录并写入追问书，但不执行。供异步追问先拿到 task_id。
+    func prepareFollowupTask(taskID prevTaskID: String, brief: String) -> (ok: Bool, record: DockTaskRecord?, message: String) {
+        guard let prev = task(byID: prevTaskID) else {
+            return (false, nil, "未找到历史任务 \(prevTaskID)")
+        }
+        guard !prev.convID.isEmpty else {
+            return (false, nil, "历史任务 \(prevTaskID) 未记录 conv_id，无法同会话追问")
+        }
+        let trimmedBrief = brief.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedBrief.isEmpty, trimmedBrief.utf8.count <= Self.maxBriefBytes else {
+            return (false, nil, "追问内容为空或超过 1MB")
+        }
+
+        let newTaskID = Self.generateTaskID()
+        let taskDir = URL(fileURLWithPath: prev.dir, isDirectory: true)
+            .appendingPathComponent(".gemini-task", isDirectory: true)
+            .appendingPathComponent(newTaskID, isDirectory: true)
+        let briefURL = taskDir.appendingPathComponent("brief.md")
+        let resultURL = taskDir.appendingPathComponent("result.md")
+
+        do {
+            try FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
+            try trimmedBrief.write(to: briefURL, atomically: true, encoding: .utf8)
+        } catch {
+            return (false, nil, "写入追问任务书失败：\(error.localizedDescription)")
+        }
+
+        let now = Date().timeIntervalSince1970
+        let record = DockTaskRecord(
+            taskID: newTaskID,
+            dir: prev.dir,
+            mountDir: prev.mountDir,
+            convID: prev.convID,
+            status: "running",
+            exitCode: nil,
+            message: "正在向原会话追问…",
+            dispatchMode: "followup",
+            briefPath: briefURL.path,
+            resultPath: resultURL.path,
+            startedAt: now,
+            updatedAt: now,
+            finishedAt: nil,
+            continueCount: 0,
+            autoContinueTotal: 0,
+            isFollowup: true,
+            resultPreview: nil
+        )
+        upsertTask(record)
+        return (true, record, "正在向原会话追问…")
+    }
+
+    private func failExistingTaskIfNeeded(taskID: String?, code: Int, message: String, status: String = "error") {
+        guard let taskID, var rec = task(byID: taskID) else { return }
+        let now = Date().timeIntervalSince1970
+        rec.status = status
+        rec.exitCode = code
+        rec.message = message
+        rec.updatedAt = now
+        rec.finishedAt = now
+        upsertTask(rec)
+    }
+
+    /// 派发前保证该挂载目录至少有一个空闲会话；没有则在 axLock 下原子检查并自动建 1 个。
     private func ensureIdleSession(mountDir: String) -> AXDriverResult {
-        let slots = loadPool().mounts[mountDir] ?? []
-        if slots.contains(where: { $0.state != "busy" }) {
-            return AXDriverResult(ok: true, code: 0, message: "已有空闲会话", mountDir: mountDir)
-        }
-        guard slots.count < Self.maxIdleConvsPerMount else {
-            return AXDriverResult(ok: false, code: 13, error: "挂载 \(mountDir) 的会话都在忙碌，等待空闲会话")
-        }
-        let existingTitles = slots.compactMap(\.title)
-        let title = Self.nextSessionTitle(mountDir: mountDir, existingTitles: existingTitles)
-        PrivateStorage.logMCP(component: "dock", message: "没有空闲会话，自动创建 \(title)", stateDir: logDir)
-        let res = axLock.withLock(highPriority: true) {
-            driver.preparePoolSlot(targetDir: mountDir, title: title)
-        }
-        if !res.ok {
-            let reason = res.error.isEmpty ? res.message : res.error
-            PrivateStorage.logMCP(component: "dock", message: "ERROR 自动建会话失败：\(reason)", stateDir: logDir)
-            return AXDriverResult(ok: false, code: res.code, error: "自动建会话失败：\(reason)")
-        }
-        if res.ok, !res.convID.isEmpty {
-            let now = Date().timeIntervalSince1970
-            mutatePool { store in
-                var list = store.mounts[mountDir] ?? []
-                if !list.contains(where: { $0.convID == res.convID }) {
-                    list.append(ConvPoolSlot(convID: res.convID, state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: now, createdAt: now, title: title))
-                }
-                store.mounts[mountDir] = list
+        axLock.withLock(highPriority: true) {
+            let slots = loadPool().mounts[mountDir] ?? []
+            if slots.contains(where: { $0.state != "busy" }) {
+                return AXDriverResult(ok: true, code: 0, message: "已有空闲会话", mountDir: mountDir)
             }
+            guard slots.count < Self.maxIdleConvsPerMount else {
+                return AXDriverResult(ok: false, code: 13, error: "挂载 \(mountDir) 的会话都在忙碌，等待空闲会话")
+            }
+            let existingTitles = slots.compactMap(\.title)
+            let title = Self.nextSessionTitle(mountDir: mountDir, existingTitles: existingTitles)
+            PrivateStorage.logMCP(component: "dock", message: "[操作] 没有空闲会话，准备新建 \(title)", stateDir: logDir)
+            let res = driver.preparePoolSlot(targetDir: mountDir, title: title)
+            if !res.ok {
+                let reason = res.error.isEmpty ? res.message : res.error
+                PrivateStorage.logMCP(component: "dock", message: "ERROR 自动建会话失败：\(reason)", stateDir: logDir)
+                return AXDriverResult(ok: false, code: res.code, error: "自动建会话失败：\(reason)")
+            }
+            if !res.convID.isEmpty {
+                let now = Date().timeIntervalSince1970
+                mutatePool { store in
+                    var list = store.mounts[mountDir] ?? []
+                    if !list.contains(where: { $0.convID == res.convID }) {
+                        list.append(ConvPoolSlot(convID: res.convID, state: "idle", taskID: nil, reservedUntil: 0, lastUsedAt: now, createdAt: now, title: title))
+                    }
+                    store.mounts[mountDir] = list
+                }
+            }
+            return res
         }
-        return res
     }
 
     func dispatch(
@@ -670,41 +838,55 @@ final class DockOrchestrator: @unchecked Sendable {
         let started = Date()
         let trimmedDir = dir.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedDir.isEmpty else {
-            return makeErrorOutcome(code: 2, taskID: "", convID: "", dir: dir, mountDir: "", resultPath: "", message: "缺少 dir 参数", started: started)
+            failExistingTaskIfNeeded(taskID: existingTaskID, code: 2, message: "缺少 dir 参数")
+            return makeErrorOutcome(code: 2, taskID: existingTaskID ?? "", convID: "", dir: dir, mountDir: "", resultPath: "", message: "缺少 dir 参数", started: started)
         }
         let canonDir = GeminiAXDriver.canonicalPath(trimmedDir)
         var isDir: ObjCBool = false
         guard FileManager.default.fileExists(atPath: canonDir, isDirectory: &isDir), isDir.boolValue else {
-            return makeErrorOutcome(code: 2, taskID: "", convID: "", dir: canonDir, mountDir: "", resultPath: "", message: "目录不存在：\(canonDir)", started: started)
+            let msg = "目录不存在：\(canonDir)"
+            failExistingTaskIfNeeded(taskID: existingTaskID, code: 2, message: msg)
+            return makeErrorOutcome(code: 2, taskID: existingTaskID ?? "", convID: "", dir: canonDir, mountDir: "", resultPath: "", message: msg, started: started)
         }
         let trimmedBrief = brief.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedBrief.isEmpty else {
-            return makeErrorOutcome(code: 2, taskID: "", convID: "", dir: canonDir, mountDir: "", resultPath: "", message: "brief 不能为空", started: started)
+            failExistingTaskIfNeeded(taskID: existingTaskID, code: 2, message: "brief 不能为空")
+            return makeErrorOutcome(code: 2, taskID: existingTaskID ?? "", convID: "", dir: canonDir, mountDir: "", resultPath: "", message: "brief 不能为空", started: started)
         }
         guard trimmedBrief.utf8.count <= Self.maxBriefBytes else {
-            return makeErrorOutcome(code: 2, taskID: "", convID: "", dir: canonDir, mountDir: "", resultPath: "", message: "brief 超过 1MB 限制", started: started)
+            failExistingTaskIfNeeded(taskID: existingTaskID, code: 2, message: "brief 超过 1MB 限制")
+            return makeErrorOutcome(code: 2, taskID: existingTaskID ?? "", convID: "", dir: canonDir, mountDir: "", resultPath: "", message: "brief 超过 1MB 限制", started: started)
         }
         let clampedTimeoutMin = max(1.0, min(timeoutMin, Self.maxTimeoutMin))
 
-        let resolvedMount = driver.resolveMount(targetDir: canonDir, idleSlotMounts: idleSlotMounts())
-        guard !resolvedMount.mountDir.isEmpty else {
-            return makeErrorOutcome(
-                code: 13,
-                taskID: "",
-                convID: "",
-                dir: canonDir,
-                mountDir: "",
-                resultPath: "",
-                message: "目录 \(canonDir) 未在 Gemini 已连接文件夹中。请先在 Gemini「设置 → 任务 → 关联的文件夹」添加父目录，再在 Gemini Helper「Agent 派活」页预建会话。",
-                started: started
-            )
+        let existingRecord = existingTaskID.flatMap { task(byID: $0) }
+        let mountDir: String
+        if let preMount = existingRecord?.mountDir, !preMount.isEmpty {
+            mountDir = preMount
+        } else {
+            let resolvedMount = driver.resolveMount(targetDir: canonDir, idleSlotMounts: idleSlotMounts())
+            guard !resolvedMount.mountDir.isEmpty else {
+                let msg = "目录 \(canonDir) 未在 Gemini 已连接文件夹中。请先在 Gemini「设置 → 任务 → 关联的文件夹」添加父目录，再在 Gemini Helper「Agent 派活」页预建会话。"
+                failExistingTaskIfNeeded(taskID: existingTaskID, code: 13, message: msg)
+                return makeErrorOutcome(
+                    code: 13,
+                    taskID: existingTaskID ?? "",
+                    convID: "",
+                    dir: canonDir,
+                    mountDir: "",
+                    resultPath: existingRecord?.resultPath ?? "",
+                    message: msg,
+                    started: started
+                )
+            }
+            mountDir = resolvedMount.mountDir
         }
-        let mountDir = resolvedMount.mountDir
         // 派发前先对账，清理用户已删除的旧会话，避免把陈旧记录当成可用会话
         _ = reconcilePoolWithSidebar(openSidebar: true)
         let ensured = ensureIdleSession(mountDir: mountDir)
         guard ensured.ok else {
-            return makeErrorOutcome(code: ensured.code, taskID: "", convID: "", dir: canonDir, mountDir: mountDir, resultPath: "", message: ensured.error, started: started)
+            failExistingTaskIfNeeded(taskID: existingTaskID, code: ensured.code, message: ensured.error)
+            return makeErrorOutcome(code: ensured.code, taskID: existingTaskID ?? "", convID: "", dir: canonDir, mountDir: mountDir, resultPath: existingRecord?.resultPath ?? "", message: ensured.error, started: started)
         }
 
         // 如果已有预创建任务（异步派发），复用其 taskID 和目录；否则新建。
@@ -758,10 +940,10 @@ final class DockOrchestrator: @unchecked Sendable {
                 resultPreview: nil
             )
         }
+        // 自动重启只在没有其他运行中任务时进行（异步模式下当前 taskID 尚未发给 Gemini，应排除自身）
+        maybeAutoRestartSlowGemini(excludingTaskID: taskID)
         upsertTask(record)
         PrivateStorage.logMCP(component: "dock", message: "派发任务 task=\(taskID) dir=\(canonDir) mount=\(mountDir)", stateDir: logDir)
-
-        maybeAutoRestartSlowGemini()
 
         // Try dispatch (with pool-busy wait & code == 14 new-conv retry)
         var effectiveAllowMenu = allowFolderMenu
@@ -771,17 +953,20 @@ final class DockOrchestrator: @unchecked Sendable {
 
         for attempt in 0..<3 {
             if isCancelled(taskID) {
+                failExistingTaskIfNeeded(taskID: taskID, code: 130, message: "任务已取消", status: "stopped")
                 return makeErrorOutcome(code: 130, taskID: taskID, convID: "", dir: canonDir, mountDir: mountDir, resultPath: resultURL.path, message: "任务已取消", started: started)
             }
-            let pool = loadPool()
-            let mountSlots = pool.mounts[mountDir] ?? []
-            let preferred = mountSlots.filter { $0.state != "busy" }
-                .sorted { $0.lastUsedAt > $1.lastUsedAt }
-                .map(\.convID)
-            let excluded = Set(mountSlots.filter { $0.state == "busy" }.map(\.convID))
 
+            // 在同一把 axLock 内读取池、派发并立即预占 convID，避免并发派发命中同一会话
             dispatchRes = axLock.withLock(highPriority: true) {
-                driver.dispatch(
+                let pool = loadPool()
+                let mountSlots = pool.mounts[mountDir] ?? []
+                let preferred = mountSlots.filter { $0.state != "busy" }
+                    .sorted { $0.lastUsedAt > $1.lastUsedAt }
+                    .map(\.convID)
+                let excluded = Set(mountSlots.filter { $0.state == "busy" }.map(\.convID))
+
+                let res = driver.dispatch(
                     targetDir: canonDir,
                     mountDir: mountDir,
                     prompt: prompt,
@@ -790,6 +975,10 @@ final class DockOrchestrator: @unchecked Sendable {
                     allowFolderMenu: effectiveAllowMenu,
                     skipPostWait: true
                 )
+                if res.ok, !res.convID.isEmpty {
+                    reserveConv(mountDir: mountDir, convID: res.convID, taskID: taskID)
+                }
+                return res
             }
 
             if dispatchRes.ok {
@@ -825,9 +1014,6 @@ final class DockOrchestrator: @unchecked Sendable {
         }
 
         let convID = dispatchRes.convID
-        if !convID.isEmpty {
-            reserveConv(mountDir: mountDir, convID: convID, taskID: taskID)
-        }
         record.convID = convID
         record.dispatchMode = dispatchRes.dispatchMode
         record.message = "已派发至 Gemini，等待执行结果…"
@@ -962,7 +1148,9 @@ final class DockOrchestrator: @unchecked Sendable {
     ) -> DockDispatchOutcome {
         let maxDeadline = started.addingTimeInterval(baseTimeoutSec * Self.maxTimeoutMultiplier)
         var deadline = started.addingTimeInterval(baseTimeoutSec)
-        var lastStatusCheck = Date()
+        // 首次提示检查约 3 秒后；完整会话检查约 10 秒后
+        var lastStatusCheck = Date().addingTimeInterval(-(Self.convStatusIntervalSec - 10.0))
+        var lastPromptCheck = Date().addingTimeInterval(-(Self.promptCheckIntervalSec - 3.0))
         var lastActivityAt = started
         var lastResultSize: Int64 = -1
         var lastAliveMtime: TimeInterval = 0
@@ -1038,7 +1226,19 @@ final class DockOrchestrator: @unchecked Sendable {
                 }
             }
 
-            // 4. Periodic 60s convStatus health check
+            // 4a. 频繁但轻量的提示检查：只看当前窗口，不滚动侧边栏
+            if nowDate.timeIntervalSince(lastPromptCheck) >= Self.promptCheckIntervalSec {
+                lastPromptCheck = nowDate
+                if let allowedTool = axLock.withLock(highPriority: false, {
+                    driver.allowPendingPromptsInMainWindow()
+                }) {
+                    PrivateStorage.logMCP(component: "dock", message: "[操作] 自动允许工具确认 tool=\(allowedTool) task=\(record.taskID)", stateDir: logDir)
+                    lastActivityAt = Date()
+                    needsAttentionSince = nil
+                }
+            }
+
+            // 4b. 定期完整会话状态检查（可能滚动侧边栏）
             if !record.convID.isEmpty && nowDate.timeIntervalSince(lastStatusCheck) >= Self.convStatusIntervalSec {
                 lastStatusCheck = nowDate
                 let t0 = CFAbsoluteTimeGetCurrent()
@@ -1049,7 +1249,7 @@ final class DockOrchestrator: @unchecked Sendable {
                 recordConvStatusLatency(latency)
 
                 if let allowedTool = st.toolAllowed {
-                    PrivateStorage.logMCP(component: "dock", message: "已自动放行工具确认 tool=\(allowedTool) task=\(record.taskID)", stateDir: logDir)
+                    PrivateStorage.logMCP(component: "dock", message: "[操作] 自动允许工具确认 tool=\(allowedTool) task=\(record.taskID)", stateDir: logDir)
                     lastActivityAt = Date()
                     needsAttentionSince = nil
                 } else if !st.ok && st.code == 10 {
@@ -1134,15 +1334,23 @@ final class DockOrchestrator: @unchecked Sendable {
         dataLock.unlock()
     }
 
-    private func maybeAutoRestartSlowGemini() {
+    /// 判断除当前任务外是否没有其他运行中任务，用于慢响应/超长运行自动重启判定。
+    func hasOtherRunningTasks(excludingTaskID: String?) -> Bool {
+        dataLock.lock()
+        defer { dataLock.unlock() }
+        return tasks.values.contains { $0.taskID != excludingTaskID && $0.status == "running" }
+    }
+
+    private func maybeAutoRestartSlowGemini(excludingTaskID: String?) {
         let now = Date().timeIntervalSince1970
         dataLock.lock()
         let recent = convStatusLatencies
         let lastRestart = lastAutoRestartAt
-        let anyRunning = tasks.values.contains { $0.status == "running" }
+        let anyOtherRunning = tasks.values.contains { $0.taskID != excludingTaskID && $0.status == "running" }
         dataLock.unlock()
 
-        guard !anyRunning, now - lastRestart >= Self.appRestartCooldownSec else { return }
+        // 有其他任务在跑时绝不能重启 Gemini，否则会打断任务
+        guard !anyOtherRunning, now - lastRestart >= Self.appRestartCooldownSec else { return }
 
         var shouldRestart = false
         if recent.count >= Self.slowConvStatusWindow {
@@ -1165,20 +1373,22 @@ final class DockOrchestrator: @unchecked Sendable {
         convStatusLatencies.removeAll()
         dataLock.unlock()
 
-        PrivateStorage.logMCP(component: "dock", message: "检测到 Gemini.app 响应变慢或连续运行超 20 小时，后台自动重启", stateDir: logDir)
-        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: GeminiAXDriver.geminiBundleID).first {
-            app.terminate()
-            let waitUntil = Date().addingTimeInterval(6.0)
-            while !app.isTerminated && Date() < waitUntil {
-                Thread.sleep(forTimeInterval: 0.2)
+        axLock.withLock(highPriority: true) {
+            PrivateStorage.logMCP(component: "dock", message: "检测到 Gemini.app 响应变慢或连续运行超 20 小时，后台自动重启", stateDir: logDir)
+            if let app = NSRunningApplication.runningApplications(withBundleIdentifier: GeminiAXDriver.geminiBundleID).first {
+                app.terminate()
+                let waitUntil = Date().addingTimeInterval(6.0)
+                while !app.isTerminated && Date() < waitUntil {
+                    Thread.sleep(forTimeInterval: 0.2)
+                }
             }
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-g", "-j", "-a", GeminiAXDriver.geminiAppPath]
+            try? proc.run()
+            proc.waitUntilExit()
+            Thread.sleep(forTimeInterval: 1.5)
         }
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = ["-g", "-j", "-a", GeminiAXDriver.geminiAppPath]
-        try? proc.run()
-        proc.waitUntilExit()
-        Thread.sleep(forTimeInterval: 1.5)
     }
 
     private func makeErrorOutcome(

@@ -337,6 +337,77 @@ struct TestRunner {
             expect(elapsed >= 0.9 && elapsed < 4, "wait_for_task respects timeout, elapsed=\(elapsed)")
         }
 
+        runTest("Security & lifecycle regression checks") {
+            // 1. Loopback Host validation
+            expect(LocalHTTPServer.isAllowedLoopbackHost("127.0.0.1:18766"), "127.0.0.1 with port allowed")
+            expect(LocalHTTPServer.isAllowedLoopbackHost("localhost:18767"), "localhost with port allowed")
+            expect(LocalHTTPServer.isAllowedLoopbackHost("[::1]:18767"), "IPv6 loopback allowed")
+            expect(!LocalHTTPServer.isAllowedLoopbackHost("192.168.1.10:18767"), "LAN IP rejected")
+            expect(!LocalHTTPServer.isAllowedLoopbackHost("not-localhost:18767"), "non-loopback host rejected")
+            expect(!LocalHTTPServer.isAllowedLoopbackHost(""), "empty host rejected")
+
+            // 2. Interpreter commands blocked from always_allow
+            let tmp = try makeTempDir("gh-sec-reg")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let rootDir = tmp.appendingPathComponent("proj", isDirectory: true)
+            let stateDir = tmp.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            let runner = try CommandRunner(roots: [rootDir.path], stateDir: stateDir, approvalTimeout: 5)
+            let okCwd = try runner.resolveCwd(rootDir.path)
+
+            runner.saveCommandPermission(cwd: okCwd.path, executable: "/bin/sh")
+            expect(!runner.isCommandAllowed(cwd: okCwd.path, executable: "/bin/sh"), "sh must never be always_allow")
+            runner.saveCommandPermission(cwd: okCwd.path, executable: "/usr/bin/python3")
+            expect(!runner.isCommandAllowed(cwd: okCwd.path, executable: "/usr/bin/python3"), "python3 must never be always_allow")
+
+            let pyReq = PendingCommandRequest(job_id: "j1", command: "python3", args: ["-c", "print(1)"], cwd: okCwd.path, executable: "/usr/bin/python3", can_always_allow: true)
+            expect(!pyReq.canAlwaysAllow, "python3 canAlwaysAllow must be false")
+            expect(!pyReq.isHighRisk, "python3 isHighRisk should stay false")
+
+            // 3. initialize protocolVersion negotiation
+            let initCustom = runner.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 10, "method": "initialize",
+                "params": ["protocolVersion": "2025-03-26"],
+            ])
+            expect((initCustom?["result"] as? [String: Any])?["protocolVersion"] as? String == "2025-03-26", "initialize echoes client protocolVersion")
+            let initDefault = runner.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 11, "method": "initialize",
+            ])
+            expect((initDefault?["result"] as? [String: Any])?["protocolVersion"] as? String == "2024-11-05", "initialize falls back to 2024-11-05")
+
+            // 4. hasOtherRunningTasks excludes current task
+            let orch = DockOrchestrator(stateDir: tmp.appendingPathComponent("dock"), logDir: tmp)
+            let now = Date().timeIntervalSince1970
+            orch.upsertTaskForAsync(DockTaskRecord(
+                taskID: "self-task", dir: rootDir.path, mountDir: rootDir.path, convID: "c-self",
+                status: "running", exitCode: nil, message: "running", dispatchMode: "",
+                briefPath: tmp.appendingPathComponent("b1.md").path,
+                resultPath: tmp.appendingPathComponent("r1.md").path,
+                startedAt: now, updatedAt: now, finishedAt: nil,
+                continueCount: 0, autoContinueTotal: 0, isFollowup: false, resultPreview: nil
+            ))
+            expect(!orch.hasOtherRunningTasks(excludingTaskID: "self-task"), "single running task should not count as another running task")
+            expect(orch.hasOtherRunningTasks(excludingTaskID: "other-task"), "another running task should be detected")
+
+            // 5. Condition wakeup on task update
+            let genBefore = orch.currentTaskChangeGeneration()
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) {
+                orch.upsertTaskForAsync(DockTaskRecord(
+                    taskID: "self-task", dir: rootDir.path, mountDir: rootDir.path, convID: "c-self",
+                    status: "done", exitCode: 0, message: "done", dispatchMode: "",
+                    briefPath: tmp.appendingPathComponent("b1.md").path,
+                    resultPath: tmp.appendingPathComponent("r1.md").path,
+                    startedAt: now, updatedAt: now + 1, finishedAt: now + 1,
+                    continueCount: 0, autoContinueTotal: 0, isFollowup: false, resultPreview: nil
+                ))
+            }
+            let waitStart = Date()
+            let genAfter = orch.waitForTaskChange(since: genBefore, until: Date().addingTimeInterval(2.0))
+            let waitElapsed = Date().timeIntervalSince(waitStart)
+            expect(genAfter > genBefore, "task change generation incremented")
+            expect(waitElapsed < 1.0, "waitForTaskChange woke up promptly on broadcast, elapsed=\(waitElapsed)")
+        }
+
         print("\nSummary: \(passedTests) passed, \(failedTests) failed")
         exit(failedTests == 0 ? 0 : 1)
     }

@@ -80,8 +80,7 @@ enum PrivateStorage {
     }
 
     static func appendPrivateLine(_ line: String, to url: URL, rotate: Bool = false) {
-        do {
-            try ensurePrivateDir(url.deletingLastPathComponent())
+        let writeBody = {
             if rotate {
                 rotateIfLarge(url)
             }
@@ -103,6 +102,17 @@ enum PrivateStorage {
                     remaining -= written
                     offset += written
                 }
+            }
+        }
+        do {
+            try ensurePrivateDir(url.deletingLastPathComponent())
+            if rotate {
+                let lockURL = url.deletingLastPathComponent().appendingPathComponent(url.lastPathComponent + ".lock")
+                try withFileLock(lockURL, shared: false) {
+                    writeBody()
+                }
+            } else {
+                writeBody()
             }
         } catch {
             return
@@ -182,8 +192,12 @@ enum PrivateStorage {
         }
         defer { close(fd) }
         _ = fchmod(fd, 0o600)
-        flock(fd, shared ? LOCK_SH : LOCK_EX)
-        defer { flock(fd, LOCK_UN) }
+        let op = shared ? LOCK_SH : LOCK_EX
+        while flock(fd, op) != 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { _ = flock(fd, LOCK_UN) }
         return try body()
     }
 }

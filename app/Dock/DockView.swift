@@ -8,11 +8,16 @@ final class ClaudeDockController: ObservableObject {
     @Published var isAccessibilityTrusted = false
     @Published var isGeminiInstalled = false
     @Published var isGeminiRunning = false
+    static let allTasksFilter = ""
+
     @Published var connectedFolders: [String] = []
-    @Published var selectedFolder: String = "" {
+    @Published var selectedFolder: String = allTasksFilter {
         didSet {
-            if oldValue != selectedFolder && !isPreparingPool {
-                clearBanner()
+            if oldValue != selectedFolder {
+                if !isPreparingPool {
+                    clearBanner()
+                }
+                syncSelectedTaskWithFilter()
             }
         }
     }
@@ -26,7 +31,7 @@ final class ClaudeDockController: ObservableObject {
     @Published var justCopiedEndpoint = false
 
     enum AgentKind {
-        case claude, kiro
+        case claude, kiro, codex
     }
 
     let orchestrator: DockOrchestrator
@@ -34,8 +39,33 @@ final class ClaudeDockController: ObservableObject {
     private var timer: Timer?
     private var bannerDismissWorkItem: DispatchWorkItem?
 
+    var isAllTasksSelected: Bool {
+        selectedFolder == Self.allTasksFilter
+    }
+
+    var filteredTasks: [DockTaskRecord] {
+        guard !isAllTasksSelected else { return tasks }
+        let selectedCanon = GeminiAXDriver.canonicalPath(selectedFolder)
+        return tasks.filter { task in
+            if !task.mountDir.isEmpty && GeminiAXDriver.canonicalPath(task.mountDir) == selectedCanon {
+                return true
+            }
+            if !task.dir.isEmpty && GeminiAXDriver.isPath(GeminiAXDriver.canonicalPath(task.dir), under: selectedCanon) {
+                return true
+            }
+            return false
+        }
+    }
+
     var selectedTask: DockTaskRecord? {
-        tasks.first { $0.taskID == selectedTaskID }
+        filteredTasks.first { $0.taskID == selectedTaskID }
+    }
+
+    private func syncSelectedTaskWithFilter() {
+        let list = filteredTasks
+        if selectedTaskID == nil || !list.contains(where: { $0.taskID == selectedTaskID }) {
+            selectedTaskID = list.first?.taskID
+        }
     }
 
     var endpointURL: String {
@@ -54,9 +84,7 @@ final class ClaudeDockController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.tasks = updated
-                if self.selectedTaskID == nil || !updated.contains(where: { $0.taskID == self.selectedTaskID }) {
-                    self.selectedTaskID = updated.first?.taskID
-                }
+                self.syncSelectedTaskWithFilter()
                 self.poolSlots = self.orchestrator.allPoolSlotCounts()
             }
         }
@@ -82,8 +110,8 @@ final class ClaudeDockController: ObservableObject {
         isGeminiRunning = check.geminiRunning
         connectedFolders = check.connectedFolders
         poolSlots = orchestrator.allPoolSlotCounts()
-        if selectedFolder.isEmpty || !connectedFolders.contains(selectedFolder) {
-            selectedFolder = connectedFolders.first ?? ""
+        if !selectedFolder.isEmpty && !connectedFolders.contains(selectedFolder) {
+            selectedFolder = Self.allTasksFilter
         }
     }
 
@@ -237,6 +265,8 @@ final class ClaudeDockController: ObservableObject {
             cmd = ["claude", "mcp", "add", "--transport", "http", "-s", "user", "gemini-app", endpointURL].joined(separator: " ")
         case .kiro:
             cmd = ["kiro-cli", "mcp", "add", "--name", "gemini-app", "--url", endpointURL, "--scope", "global"].joined(separator: " ")
+        case .codex:
+            cmd = ["codex", "mcp", "add", "gemini-app", "--url", endpointURL].joined(separator: " ")
         }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cmd, forType: .string)
@@ -405,6 +435,9 @@ struct ClaudeDockWorkspaceView: View {
 
                 if !dock.connectedFolders.isEmpty {
                     Picker("挂载目录", selection: $dock.selectedFolder) {
+                        Text("所有任务")
+                            .tag(ClaudeDockController.allTasksFilter)
+                        Divider()
                         ForEach(dock.connectedFolders, id: \.self) { folder in
                             let count = dock.poolSlots[folder] ?? 0
                             Text("\(URL(fileURLWithPath: folder).lastPathComponent)（\(count) 会话）")
@@ -422,8 +455,8 @@ struct ClaudeDockWorkspaceView: View {
                         Label(dock.isPreparingPool ? "建会话中…" : "预建 1 会话", systemImage: "rectangle.stack.badge.plus")
                             .font(.caption.weight(.medium))
                     }
-                    .liquidGlassButton(prominent: (dock.poolSlots[dock.selectedFolder] ?? 0) == 0 && !dock.connectedFolders.isEmpty)
-                    .disabled(dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
+                    .liquidGlassButton(prominent: !dock.isAllTasksSelected && (dock.poolSlots[dock.selectedFolder] ?? 0) == 0 && !dock.connectedFolders.isEmpty)
+                    .disabled(dock.isAllTasksSelected || dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
 
                     Button {
                         dock.preparePool(count: 2)
@@ -432,7 +465,7 @@ struct ClaudeDockWorkspaceView: View {
                             .font(.caption.weight(.medium))
                     }
                     .liquidGlassButton()
-                    .disabled(dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
+                    .disabled(dock.isAllTasksSelected || dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
 
                     Menu {
                         Button("一键接入 Claude Code") {
@@ -453,6 +486,9 @@ struct ClaudeDockWorkspaceView: View {
                         }
                         Button("复制 Kiro CLI 命令") {
                             dock.copyRegisterCommand(for: .kiro)
+                        }
+                        Button("复制 Codex 命令") {
+                            dock.copyRegisterCommand(for: .codex)
                         }
                     } label: {
                         Label(dock.justCopiedEndpoint ? "已复制接入命令" : "一键接入", systemImage: dock.justCopiedEndpoint ? "checkmark" : "bolt.horizontal.circle")
@@ -497,7 +533,7 @@ struct ClaudeDockWorkspaceView: View {
             HStack(spacing: 14) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("派活任务(\(dock.tasks.count))", systemImage: "paperplane.circle")
+                        Label("派活任务(\(dock.filteredTasks.count))", systemImage: "paperplane.circle")
                             .font(.headline.monospacedDigit())
                         Spacer()
                         Button {
@@ -512,16 +548,16 @@ struct ClaudeDockWorkspaceView: View {
                     .padding(.horizontal, 14)
                     .padding(.top, 14)
 
-                    if dock.tasks.isEmpty {
+                    if dock.filteredTasks.isEmpty {
                         VStack(spacing: 10) {
                             Spacer()
                             Image(systemName: "paperplane")
                                 .font(.system(size: 28))
                                 .foregroundStyle(.secondary.opacity(0.75))
-                            Text("尚无派活记录")
+                            Text(dock.tasks.isEmpty ? "尚无派活记录" : "该目录下尚无派活记录")
                                 .font(.callout.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            Text("端口 18767 仅暴露 dispatch / followup / status")
+                            Text("端口 18767 仅暴露 dispatch / followup / status / wait_for_task")
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                                 .multilineTextAlignment(.center)
@@ -532,7 +568,7 @@ struct ClaudeDockWorkspaceView: View {
                     } else {
                         ScrollView {
                             LazyVStack(spacing: 8) {
-                                ForEach(dock.tasks) { task in
+                                ForEach(dock.filteredTasks) { task in
                                     DockTaskRowCard(
                                         task: task,
                                         briefSummary: ClaudeDockController.briefSummary(dock.readBriefText(for: task)),
