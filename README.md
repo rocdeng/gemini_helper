@@ -6,20 +6,28 @@ Gemini 的本机命令协助与任务派发工具，纯 Swift 实现的 macOS �
 
 | 通道 | 端口 | 方向 | 工具 |
 | :--- | :--- | :--- | :--- |
-| **本机命令** | `127.0.0.1:18766/mcp` | Gemini App → 本机 | `host_run_command` |
+| **本机命令** | `127.0.0.1:18766/mcp` | Gemini App → 本机 | `host_run_command`、`host_command_result` |
 | **Claude 派活** | `127.0.0.1:18767/mcp` | Claude → Gemini App | `dispatch`、`followup`、`status` |
 
 ## 本机命令通道
 
 Gemini 沙箱能力不够时，通过 Helper 在真实用户环境执行命令（如 `git`、`gh`、需要 Keychain 凭据的操作）。
 
-所有命令默认需要人工审批，弹窗置顶显示完整命令和实际目录：
+**只有破坏性命令需要人工审批**，其余命令自动执行。审批弹窗统一按高危样式显示：红色脉冲边框、「高危命令」标签，置顶并响一声提示音。只能逐次处理，不提供「始终允许」，也没有倒计时，不点就不执行（300 秒后按超时拒绝）：
 
 - **允许一次**：只执行当前命令。
-- **始终允许**：按实际目录＋可执行文件绝对路径永久放行。
-- **拒绝**：不启动命令。
+- **拒绝**：不启动命令（默认按钮）。
 
-`rm`、`rmdir`、`shred`、`sudo`、`su`、`dd`、`diskutil`、`mkfs`、`shutdown`、`reboot` 只能逐次批准，不提供永久允许按钮。
+触发审批的条件，命中任意一条即可：
+
+1. 命令名是 `rm`、`rmdir`、`shred`、`sudo`、`su`、`dd`、`diskutil`、`mkfs`、`shutdown`、`reboot`。
+2. 参数文本中出现上述命令名，或 `unlink`、`rmtree`、`removeItem`、`rmSync`、`unlinkSync`、`os.remove`、`os.unlink`、`os.rmdir`、`find … -delete`。用于识别 `bash -c "rm -f x"`、`python3 -c "shutil.rmtree(...)"` 这类写法。
+
+`git`、`gh` 的所有子命令（包括 `git push --force`、`git reset --hard`、`git clean`、`gh workflow run`）都自动执行。
+
+第 2 条是文本匹配：删除语句写在脚本文件里、或用未列出的 API 删除时识别不到；普通参数里出现这些词（如提交说明 `"rm old file"`）也会触发一次审批。
+
+旧版「始终允许」规则不再生效。
 
 ### 配置 Gemini 本地 MCP
 
@@ -30,7 +38,7 @@ Gemini 沙箱能力不够时，通过 Helper 在真实用户环境执行命令�
 | 名称 | `gemini-helper` |
 | 命令 | `/Users/dengpeng/.local/share/gemini-helper/gemini-helper-bridge` |
 
-这是编译好的原生二进制，不是 Python 脚本。修改工具 schema 后需删除并重新注册连接器。
+这是编译好的原生二进制，不是 Python 脚本。修改工具 schema 后需删除并重新注册连接器，新增的 `host_command_result` 才会出现在 Gemini 里。
 
 ## Claude 派活通道
 

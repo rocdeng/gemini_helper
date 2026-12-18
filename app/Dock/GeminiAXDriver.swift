@@ -33,6 +33,7 @@ struct AXDriverResult: Sendable {
     var sidebarDesc: String = ""
     var continued: Bool = false
     var stopped: Bool = false
+    var maybeSent: Bool = false
     var toolAllowed: String? = nil
 }
 
@@ -56,10 +57,13 @@ final class GeminiAXDriver: @unchecked Sendable {
     static let windowAppearTimeoutSec: Double = 5.0
     static let modeSwitchTimeoutSec: Double = 4.0
     static let sendEnableTimeoutSec: Double = 3.0
-    static let submitVerifyHalfTimeoutSec: Double = 2.5
+    /// 派活消息前自动插入的连接器名（Gemini「关联的应用」里的显示名）。插入 @ 标签后，本轮才会把 gemini-helper 的工具交给模型。
+    static let helperMentionName = "gemini_helper"
+    static let mentionPopoverTimeoutSec: Double = 3.0
+    static let submitVerifyTimeoutSec: Double = 3.5
     static let backupPromptPostDispatchWaitSec: Double = 1.5
     static let skipPostWaitSettleUs: UInt32 = 150_000
-    static let skipPostWaitQuickVerifySec: Double = 0.3
+    static let skipPostWaitQuickVerifySec: Double = 2.0
     static let backupPromptDismissWaitSec: Double = 2.0
     static let maxReuseScanCandidates = 15
     static let sidebarToggleTimeoutSec: Double = 1.5
@@ -303,15 +307,15 @@ final class GeminiAXDriver: @unchecked Sendable {
         return steps
     }
 
+    private static let toolConfirmationRegexes: [NSRegularExpression] = [
+        #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
+        #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
+    ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+
     static func toolConfirmationName(_ text: String) -> String? {
-        let patterns = [
-            #"^要运行\s*[“「『"]([^”」』"\r\n]+)[”」』"]\s*吗\s*[?？]$"#,
-            #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
-        ]
         let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        for pattern in patterns {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-                  let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
+        for regex in toolConfirmationRegexes {
+            guard let match = regex.firstMatch(in: title, range: NSRange(title.startIndex..., in: title)),
                   let range = Range(match.range(at: 1), in: title) else { continue }
             return String(title[range])
         }
@@ -350,6 +354,12 @@ final class GeminiAXDriver: @unchecked Sendable {
     }
 
     /// 网络访问权限提示的标题文案（Gemini 运行需要联网命令时弹出）。
+    /// @ 候选列表里连接器按钮的描述形如 "gemini_helper, gemini_helper, 关联的应用"。
+    static func isHelperMentionCandidate(desc: String, name: String = helperMentionName) -> Bool {
+        let first = desc.split(separator: ",", maxSplits: 1).first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+        return first.caseInsensitiveCompare(name) == .orderedSame
+    }
+
     static func isNetworkAccessPrompt(_ text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         // 宽松匹配：包含网络访问相关关键词即可
@@ -489,9 +499,9 @@ final class GeminiAXDriver: @unchecked Sendable {
         Thread.sleep(forTimeInterval: 2.0)
         let sessionTitle = (title?.isEmpty == false ? title! : "[GH] \(URL(fileURLWithPath: bestRoot).lastPathComponent)")
         let initPrompt = "@gemini_helper \(sessionTitle)\n初始化后台可复用会话（mount=\(bestRoot)），后续任务结果将写入 .gemini-task/<task_id>/result.md。请只回复 OK，不要修改任何文件。"
-        let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
+        let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt, mentionHelper: false)
         if !sent.ok {
-            return AXDriverResult(ok: false, code: 14, error: sent.error ?? "初始化会话发送失败", mountDir: bestRoot, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
+            return AXDriverResult(ok: false, code: 14, error: sent.error ?? "初始化会话发送失败", mountDir: bestRoot, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec, maybeSent: sent.maybeSent)
         }
         var newConvId = ""
         _ = waitUntil(timeoutSec: 5.0, intervalMs: 120) {
@@ -584,6 +594,11 @@ final class GeminiAXDriver: @unchecked Sendable {
             }
         }
 
+        func menuNearButton(_ menu: AXUIElement) -> Bool {
+            guard let mf = axFrame(menu), let bf = axFrame(btnNow), mf.width > 0, mf.height > 0 else { return false }
+            return abs(mf.minX - bf.minX) < 420 && abs(mf.minY - bf.minY) < 700
+        }
+
         func findOpenContextMenu() -> AXUIElement? {
             if let parent = axParent(btnNow) {
                 for child in axChildren(parent) where axString(child, kAXRoleAttribute) == "AXMenu" {
@@ -602,7 +617,7 @@ final class GeminiAXDriver: @unchecked Sendable {
                     let mid = axString(menu, "AXIdentifier")
                     let hasRename = findRenameMenuItem(menu) != nil
                     let fw = Double(axFrame(menu)?.size.width ?? 0)
-                    if Self.isMatchingConversationContextMenu(menuId: mid, hasRenameItem: hasRename, frameWidth: fw, targetConvId: convID, inTargetCell: false) {
+                    if hasRename, (mid == convID || (mid.isEmpty && fw > 0 && menuNearButton(menu))) {
                         return menu
                     }
                 }
@@ -611,7 +626,7 @@ final class GeminiAXDriver: @unchecked Sendable {
                 let mid = axString(child, "AXIdentifier")
                 let hasRename = findRenameMenuItem(child) != nil
                 let fw = Double(axFrame(child)?.size.width ?? 0)
-                if Self.isMatchingConversationContextMenu(menuId: mid, hasRenameItem: hasRename, frameWidth: fw, targetConvId: convID, inTargetCell: false) {
+                if hasRename, (mid == convID || (mid.isEmpty && fw > 0 && menuNearButton(child))) {
                     return child
                 }
             }
@@ -819,7 +834,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             dispatchMode = "new_menu"
             let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
             if !sent.ok {
-                return AXDriverResult(ok: false, code: 14, error: sent.error ?? "发送任务失败", folderMode: folderMode, mountDir: conn.mountDir, targetDir: absDir, prevApp: snapshot.prevAppName, backupSkipped: sent.backupSkipped, dispatchMode: dispatchMode, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
+                return AXDriverResult(ok: false, code: 14, error: sent.error ?? "发送任务失败", folderMode: folderMode, mountDir: conn.mountDir, targetDir: absDir, prevApp: snapshot.prevAppName, backupSkipped: sent.backupSkipped, dispatchMode: dispatchMode, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec, maybeSent: sent.maybeSent)
             }
             var newCid = ""
             _ = waitUntil(timeoutSec: 3.0, intervalMs: 120) {
@@ -873,7 +888,8 @@ final class GeminiAXDriver: @unchecked Sendable {
                 prevApp: prevName,
                 backupSkipped: sent.backupSkipped,
                 convID: selectedConvId,
-                dispatchMode: dispatchMode
+                dispatchMode: dispatchMode,
+                maybeSent: sent.maybeSent
             )
         }
         return AXDriverResult(
@@ -899,7 +915,8 @@ final class GeminiAXDriver: @unchecked Sendable {
         }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         guard ensureSidebarVisible(axApp), getMainWindow(axApp) != nil else {
-            return AXDriverResult(ok: true, code: 0, message: "未能读取 Gemini 主窗口或侧边栏", geminiRunning: true, convID: convID, convFound: false)
+            // 锁屏或窗口暂不可读时不能断言会话丢失，交由轮询等待恢复
+            return AXDriverResult(ok: false, code: 11, error: "未能读取 Gemini 主窗口或侧边栏（可能锁屏）", geminiRunning: true, convID: convID, convFound: false)
         }
         let search = findSidebarConversationWithScroll(axApp, convId: convID)
         defer {
@@ -924,18 +941,8 @@ final class GeminiAXDriver: @unchecked Sendable {
                 return st.btnSelected || st.btnValueSelected || st.parentRowSelected
             }
             if selected, let window = getMainWindow(axApp) {
-                if performAllowNetworkAccess(window) {
-                    toolAllowed = "network_access"
-                } else {
-                    toolAllowed = performAllowToolConfirmation(window)
-                }
-            }
-        }
-
-        // 网络访问提示可能出现在任何状态（不只"需要注意"），仅在允许自动确认时检查主窗口
-        if allowToolConfirmation && toolAllowed == nil {
-            if let mw = getMainWindow(axApp), performAllowNetworkAccess(mw) {
-                toolAllowed = "network_access"
+                // 网络访问确认暂时停用，只自动处理标准工具运行确认
+                toolAllowed = performAllowToolConfirmation(window)
             }
         }
 
@@ -1031,9 +1038,12 @@ final class GeminiAXDriver: @unchecked Sendable {
         if !isConversationIdleAndReady(wCheck) {
             return AXDriverResult(ok: false, code: 14, error: "会话 \(convID) 当前输入框不可用", mountDir: mountCanonical, convID: convID, convFound: true)
         }
+        if readComposerDraft(wCheck) != nil {
+            return AXDriverResult(ok: false, code: 14, error: "草稿保护拦截：会话 \(convID) 输入框存在未发送草稿，已跳过发送", mountDir: mountCanonical, convID: convID, convFound: true)
+        }
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt)
         if !sent.ok {
-            return AXDriverResult(ok: false, code: 14, error: sent.error ?? "在原会话发送提示失败", mountDir: mountCanonical, backupSkipped: sent.backupSkipped, convID: convID, convFound: true)
+            return AXDriverResult(ok: false, code: 14, error: sent.error ?? "在原会话发送提示失败", mountDir: mountCanonical, backupSkipped: sent.backupSkipped, convID: convID, convFound: true, maybeSent: sent.maybeSent)
         }
         return AXDriverResult(ok: true, code: 0, message: "已在原会话发送提示", mountDir: mountCanonical, backupSkipped: sent.backupSkipped, convID: convID, convFound: true, sidebarDesc: descNow, continued: true)
     }
@@ -1116,6 +1126,22 @@ final class GeminiAXDriver: @unchecked Sendable {
         guard AXIsProcessTrusted(), let app = getGeminiApp() else { return false }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         return getMainWindow(axApp) != nil
+    }
+
+    static func isNonEmptyDraft(_ text: String) -> Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func isGeminiFrontmost() -> Bool {
+        NSWorkspace.shared.frontmostApplication?.bundleIdentifier == Self.geminiBundleID
+    }
+
+    /// 只读检查当前主窗口输入框是否存在未发送草稿，不切换会话、不修改焦点。
+    func currentWindowUnsentDraft() -> String? {
+        guard AXIsProcessTrusted(), let app = getGeminiApp() else { return nil }
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        guard let mw = getMainWindow(axApp) else { return nil }
+        return readComposerDraft(mw)
     }
 
     // MARK: - Low-Level AX Primitives
@@ -1235,11 +1261,14 @@ final class GeminiAXDriver: @unchecked Sendable {
     }
 
     private func getMainWindow(_ axApp: AXUIElement) -> AXUIElement? {
-        let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        let rawWindows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        // AX 异常时 kAXWindowsAttribute 可能返回应用自身等非窗口元素，只保留真正的 AXWindow
+        let windows = rawWindows.filter { axString($0, kAXRoleAttribute) == "AXWindow" }
         let candidates = windows.filter { w in
             let sub = axString(w, kAXSubroleAttribute)
             let id = axString(w, "AXIdentifier")
-            if sub != "AXStandardWindow" || id == "open-panel" { return false }
+            if !sub.isEmpty && sub != "AXStandardWindow" { return false }
+            if id == "open-panel" { return false }
             if let f = axFrame(w), f.height < Self.mainWindowMinHeight { return false }
             return true
         }
@@ -1249,7 +1278,50 @@ final class GeminiAXDriver: @unchecked Sendable {
         }) {
             return main
         }
-        return candidates.first
+        if let best = candidates.max(by: { a, b in
+            let fa = axFrame(a) ?? .zero
+            let fb = axFrame(b) ?? .zero
+            return (fa.width * fa.height) < (fb.width * fb.height)
+        }) {
+            return best
+        }
+        // 回退：kAXWindowsAttribute 不可用时尝试主窗口/聚焦窗口属性
+        for attr in [kAXMainWindowAttribute, kAXFocusedWindowAttribute] {
+            if let obj = axAttr(axApp, attr), CFGetTypeID(obj) == AXUIElementGetTypeID() {
+                let w = obj as! AXUIElement
+                if axString(w, kAXRoleAttribute) == "AXWindow" {
+                    let sub = axString(w, kAXSubroleAttribute)
+                    if sub.isEmpty || sub == "AXStandardWindow" {
+                        return w
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    /// 获取主窗口失败时，把 Gemini 的 AX 窗口概况写入 mcp.log 便于排查。
+    private func logAXWindowDiagnostics(_ axApp: AXUIElement) {
+        let windows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        var parts: [String] = []
+        for w in windows {
+            let role = axString(w, kAXRoleAttribute)
+            let sub = axString(w, kAXSubroleAttribute)
+            let id = axString(w, "AXIdentifier")
+            let title = axString(w, kAXTitleAttribute)
+            let h = axFrame(w)?.height ?? -1
+            parts.append("role=\(role) sub=\(sub) id=\(id) title=\(title.prefix(30)) h=\(h)")
+        }
+        var extra = ""
+        for (name, attr) in [("main", kAXMainWindowAttribute), ("focused", kAXFocusedWindowAttribute)] {
+            if let obj = axAttr(axApp, attr), CFGetTypeID(obj) == AXUIElementGetTypeID() {
+                let el = obj as! AXUIElement
+                extra += " \(name)=(role=\(axString(el, kAXRoleAttribute)) title=\(axString(el, kAXTitleAttribute).prefix(20)))"
+            } else {
+                extra += " \(name)=nil"
+            }
+        }
+        PrivateStorage.logMCP(component: "ax", message: "AX 窗口诊断: count=\(windows.count) [\(parts.joined(separator: " | "))]\(extra)", stateDir: PrivateStorage.defaultStateDir)
     }
 
     private func getOpenPanel(_ axApp: AXUIElement) -> AXUIElement? {
@@ -1272,7 +1344,10 @@ final class GeminiAXDriver: @unchecked Sendable {
             _ = runProcess("/usr/bin/open", ["-g", "googlegemini://newchat"])
             _ = waitUntil(timeoutSec: 8.0, intervalMs: 150) { getMainWindow(axApp) != nil }
         }
-        guard let mw = getMainWindow(axApp) else { return nil }
+        guard let mw = getMainWindow(axApp) else {
+            logAXWindowDiagnostics(axApp)
+            return nil
+        }
         if wasHidden {
             _ = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue)
         } else {
@@ -1387,8 +1462,9 @@ final class GeminiAXDriver: @unchecked Sendable {
     }
 
     private func findContentContainer(_ mw: AXUIElement) -> AXUIElement? {
-        let ch = findSplitGroupChildren(mw)
-        return ch.count >= 2 ? ch[1] : nil
+        let groups = findSplitGroupChildren(mw).filter { axString($0, kAXRoleAttribute) == "AXGroup" }
+        // 结构通常是 [侧边栏 AXGroup, AXSplitter, 内容区 AXGroup]
+        return groups.last
     }
 
     /// 读取侧边栏当前实际存在的会话 ID；无法读取时返回 nil（避免误删池记录）。
@@ -1444,6 +1520,13 @@ final class GeminiAXDriver: @unchecked Sendable {
                 guard let w = getMainWindow(axApp) else { return false }
                 return hasAnySidebarConversation(w)
             }
+        }
+        logAXWindowDiagnostics(axApp)
+        if let w = getMainWindow(axApp) {
+            PrivateStorage.logMCP(component: "ax", message: "侧边栏不可见: mw title=\(axString(w, kAXTitleAttribute)) frame=\(String(describing: axFrame(w)))", stateDir: PrivateStorage.defaultStateDir)
+            var lines: [String] = []
+            dumpAXTree(w, maxDepth: 8, lines: &lines)
+            PrivateStorage.logMCP(component: "ax", message: "mw AX 树(\(lines.count) 行):\n" + lines.prefix(80).joined(separator: "\n"), stateDir: PrivateStorage.defaultStateDir)
         }
         return false
     }
@@ -1509,6 +1592,12 @@ final class GeminiAXDriver: @unchecked Sendable {
         let joined = texts.joined(separator: "\n")
         let mountMarkers = [mountCanonical + "/", mountCanonical + "）", mountCanonical + ")", "mount=" + mountCanonical]
         return mountMarkers.contains { joined.contains($0) }
+    }
+
+    private func readComposerDraft(_ mw: AXUIElement) -> String? {
+        guard let ta = findComposerTextArea(mw) else { return nil }
+        let text = axString(ta, kAXValueAttribute)
+        return Self.isNonEmptyDraft(text) ? text : nil
     }
 
     private func isConversationIdleAndReady(_ mw: AXUIElement) -> Bool {
@@ -1711,7 +1800,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             if !settled { continue }
             usleep(120_000)
             guard let wCheck = getMainWindow(axApp) else { continue }
-            if !isConversationIdleAndReady(wCheck) { skippedBusy += 1; continue }
+            if !isConversationIdleAndReady(wCheck) || readComposerDraft(wCheck) != nil { skippedBusy += 1; continue }
             if cand.registered {
                 if hasExactFolderChip(wCheck, expectedName: mountBase) {
                     return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
@@ -2086,23 +2175,76 @@ final class GeminiAXDriver: @unchecked Sendable {
         return true
     }
 
-    private func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPostWait: Bool = false) -> (ok: Bool, backupSkipped: Bool, error: String?) {
-        guard let mw = getMainWindow(axApp), let ta = findComposerTextArea(mw) else {
-            return (false, false, "未找到任务输入框(AXTextArea)")
+    /// 在输入框里插入 @gemini_helper 连接器标签：写入 "@" 加名字前缀，等候选列表出现后按下对应按钮。
+    /// 成功时输入框内容以 "@gemini_helper" 开头，光标在末尾。
+    private func insertHelperMention(_ axApp: AXUIElement, textArea ta: AXUIElement) -> Bool {
+        let name = Self.helperMentionName
+        let query = "@" + String(name.prefix(max(1, name.count - 3)))
+        guard AXUIElementSetAttributeValue(ta, kAXValueAttribute as CFString, query as CFTypeRef) == .success else {
+            return false
         }
-        var writeOk = false
+        var candidate: AXUIElement?
+        _ = waitUntil(timeoutSec: Self.mentionPopoverTimeoutSec, intervalMs: 100) {
+            guard let w = getMainWindow(axApp),
+                  let pop = axFind(w, maxDepth: 22, pred: { axString($0, "AXIdentifier") == "borderlessPopoverWindow" }) else {
+                return false
+            }
+            candidate = axFind(pop, maxDepth: 8, pred: { el in
+                axString(el, kAXRoleAttribute) == "AXButton" && Self.isHelperMentionCandidate(desc: axString(el, kAXDescriptionAttribute))
+            })
+            return candidate != nil
+        }
+        guard let btn = candidate, axPress(btn) == .success else {
+            return false
+        }
+        return waitUntil(timeoutSec: 1.5, intervalMs: 80) {
+            axString(ta, kAXValueAttribute).hasPrefix("@" + name)
+        }
+    }
+
+    /// 把光标移到输入框末尾并插入文本，保留前面已插入的连接器标签。
+    private func appendToComposer(_ ta: AXUIElement, text: String) -> Bool {
+        let length = (axAttr(ta, kAXNumberOfCharactersAttribute) as? Int) ?? axString(ta, kAXValueAttribute).utf16.count
+        var end = CFRange(location: length, length: 0)
+        guard let range = AXValueCreate(.cfRange, &end),
+              AXUIElementSetAttributeValue(ta, kAXSelectedTextRangeAttribute as CFString, range) == .success,
+              AXUIElementSetAttributeValue(ta, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success else {
+            return false
+        }
+        return true
+    }
+
+    /// 写入任务文本。mentionHelper 为 true 时先插入 @gemini_helper 标签；插入失败则退回只写纯文本，不阻断派活。
+    private func writePrompt(_ axApp: AXUIElement, textArea ta: AXUIElement, prompt: String, mentionHelper: Bool) -> Bool {
+        if mentionHelper {
+            if insertHelperMention(axApp, textArea: ta), appendToComposer(ta, text: prompt) {
+                usleep(180_000)
+                let readback = axString(ta, kAXValueAttribute)
+                let promptHead = String(prompt.trimmingCharacters(in: .whitespacesAndNewlines).prefix(20))
+                if readback.hasPrefix("@" + Self.helperMentionName), readback.contains(promptHead) {
+                    return true
+                }
+            }
+            PrivateStorage.logMCP(component: "ax", message: "WARN 未能插入 @\(Self.helperMentionName) 标签，本次只发送纯文本任务", stateDir: PrivateStorage.defaultStateDir)
+        }
         for _ in 0..<2 {
             let err = AXUIElementSetAttributeValue(ta, kAXValueAttribute as CFString, prompt as CFTypeRef)
             usleep(180_000)
             let readback = axString(ta, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
             if err == .success && !readback.isEmpty {
-                writeOk = true
-                break
+                return true
             }
             usleep(150_000)
         }
-        guard writeOk else {
-            return (false, false, "后台写入 Gemini 任务输入框失败")
+        return false
+    }
+
+    private func inputAndSendPromptBackground(_ axApp: AXUIElement, prompt: String, skipPostWait: Bool = false, mentionHelper: Bool = true) -> (ok: Bool, backupSkipped: Bool, maybeSent: Bool, error: String?) {
+        guard let mw = getMainWindow(axApp), let ta = findComposerTextArea(mw) else {
+            return (false, false, false, "未找到任务输入框(AXTextArea)")
+        }
+        guard writePrompt(axApp, textArea: ta, prompt: prompt, mentionHelper: mentionHelper) else {
+            return (false, false, false, "后台写入 Gemini 任务输入框失败")
         }
 
         let hasSend = waitUntil(timeoutSec: Self.sendEnableTimeoutSec, intervalMs: 60) {
@@ -2113,7 +2255,7 @@ final class GeminiAXDriver: @unchecked Sendable {
         guard hasSend,
               let w = getMainWindow(axApp),
               let sendBtn = axFind(w, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }) else {
-            return (false, false, "未找到可用的发送按钮(send_button)")
+            return (false, false, false, "未找到可用的发送按钮(send_button)")
         }
 
         func verifySubmitted(timeout: Double) -> Bool {
@@ -2132,19 +2274,12 @@ final class GeminiAXDriver: @unchecked Sendable {
         if skipPostWait {
             usleep(Self.skipPostWaitSettleUs)
             if dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: 0.0) { backupSkipped = true }
-            var submitted = verifySubmitted(timeout: Self.skipPostWaitQuickVerifySec)
-            if !submitted {
-                if let wRetry = getMainWindow(axApp),
-                   let sbRetry = axFind(wRetry, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }),
-                   (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
-                    axPress(sbRetry)
-                }
-                submitted = verifySubmitted(timeout: Self.submitVerifyHalfTimeoutSec)
-            }
+            // MAYBE_SENT 防重发：点击一次发送后只等待确认，绝不二次点击 send_button
+            let submitted = verifySubmitted(timeout: Self.skipPostWaitQuickVerifySec)
             guard submitted else {
-                return (false, backupSkipped, "后台点击发送按钮后未确认发出，输入框仍非空")
+                return (false, backupSkipped, true, "MAYBE_SENT: 后台已点击发送按钮但未确认输入框清空，为避免重复发送已停止重试")
             }
-            return (true, backupSkipped, nil)
+            return (true, backupSkipped, false, nil)
         }
 
         usleep(400_000)
@@ -2161,22 +2296,14 @@ final class GeminiAXDriver: @unchecked Sendable {
             usleep(450_000)
         }
 
-        var submitted = verifySubmitted(timeout: Self.submitVerifyHalfTimeoutSec)
-        if !submitted {
-            if let wRetry = getMainWindow(axApp),
-               let sbRetry = axFind(wRetry, maxDepth: 18, pred: { axString($0, "AXIdentifier") == "send_button" }),
-               (axBool(sbRetry, kAXEnabledAttribute) ?? false) {
-                axPress(sbRetry)
-            }
-            submitted = verifySubmitted(timeout: Self.submitVerifyHalfTimeoutSec)
-        }
+        let submitted = verifySubmitted(timeout: Self.submitVerifyTimeoutSec)
         guard submitted else {
-            return (false, backupSkipped, "后台点击发送按钮后输入框未清空，任务可能未成功发出")
+            return (false, backupSkipped, true, "MAYBE_SENT: 后台已点击发送按钮但未确认输入框清空，为避免重复发送已停止重试")
         }
         if !backupSkipped && dismissBackupLimitCardIfPresent(axApp, waitTimeoutSec: Self.backupPromptPostDispatchWaitSec) {
             backupSkipped = true
         }
-        return (true, backupSkipped, nil)
+        return (true, backupSkipped, false, nil)
     }
 
     /// 只检查当前主窗口里的网络/工具确认提示，不滚动侧边栏、不切换会话。
@@ -2184,8 +2311,15 @@ final class GeminiAXDriver: @unchecked Sendable {
         guard let app = getGeminiApp() else { return nil }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         guard let mw = getMainWindow(axApp) else { return nil }
-        if performAllowNetworkAccess(mw) { return "network_access" }
-        return performAllowToolConfirmation(mw)
+        // 先检查窗口级 AXSheet，再扫描内容区，跳过侧边栏和历史列表
+        var sheets: [AXUIElement] = []
+        axFindAll(mw, maxDepth: 2, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }, out: &sheets)
+        for sheet in sheets {
+            if let tool = performAllowToolConfirmation(sheet) { return tool }
+        }
+        let root = findContentContainer(mw) ?? mw
+        // 网络访问确认暂时停用，只自动处理标准工具运行确认
+        return performAllowToolConfirmation(root)
     }
 
     /// 打印 AX 树（调试用），写入 mcp.log。
@@ -2245,8 +2379,10 @@ final class GeminiAXDriver: @unchecked Sendable {
 
         var container = axParent(title)
         for _ in 0..<3 {
-            guard let card = container, !CFEqual(card, window) else { return false }
+            guard let card = container else { return false }
             let role = axString(card, kAXRoleAttribute)
+            let isRoot = CFEqual(card, window)
+            if isRoot && role != "AXSheet" { return false }
             if role != "AXGroup" && role != "AXSheet" { return false }
             var buttons: [AXUIElement] = []
             axFindAll(card, maxDepth: 12, pred: { el in
@@ -2265,6 +2401,7 @@ final class GeminiAXDriver: @unchecked Sendable {
                 PrivateStorage.logMCP(component: "dock", message: pressed ? "[操作] 自动允许网络访问" : "WARN 网络访问提示：点击允许按钮失败", stateDir: PrivateStorage.defaultStateDir)
                 return pressed
             }
+            if isRoot { break }
             container = axParent(card)
         }
         PrivateStorage.logMCP(component: "dock", message: "网络访问提示：未找到允许按钮", stateDir: PrivateStorage.defaultStateDir)
@@ -2289,8 +2426,10 @@ final class GeminiAXDriver: @unchecked Sendable {
 
         var container = axParent(title)
         for _ in 0..<3 {
-            guard let card = container, !CFEqual(card, window) else { return nil }
+            guard let card = container else { return nil }
             let role = axString(card, kAXRoleAttribute)
+            let isRoot = CFEqual(card, window)
+            if isRoot && role != "AXSheet" { return nil }
             if role != "AXGroup" && role != "AXSheet" { return nil }
             var buttons: [AXUIElement] = []
             axFindAll(card, maxDepth: 12, pred: { el in
@@ -2306,6 +2445,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             if let button = buttons.first {
                 return axPress(button) == .success ? name : nil
             }
+            if isRoot { break }
             container = axParent(card)
         }
         return nil

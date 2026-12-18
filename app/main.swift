@@ -1,8 +1,34 @@
 import AppKit
+import Combine
 import ServiceManagement
 import SwiftUI
 
 typealias PendingCommand = PendingCommandRequest
+
+enum AppVersion {
+    static let short: String = {
+        if let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return "0.4.0"
+    }()
+
+    static let build: String? = {
+        if let value = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String {
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+        }
+        return nil
+    }()
+
+    static var display: String {
+        if let build {
+            return "v\(short) (\(build))"
+        }
+        return "v\(short)"
+    }
+}
 
 struct CommandLog: Identifiable {
     private static let alwaysAllowBlockedCommands = PendingCommandRequest.alwaysAllowBlockedCommands
@@ -85,6 +111,7 @@ struct CommandLog: Identifiable {
         case "once": return "本次允许"
         case "always": return "始终允许"
         case "remembered": return "永久授权自动放行"
+        case "auto": return "自动允许"
         case "rejected": return "已拒绝"
         case "timeout": return "审批超时"
         default: return "—"
@@ -145,6 +172,10 @@ final class DockController: ObservableObject {
 
     private var commandService: CommandMCPService?
     private var timer: Timer?
+    private var lastRequestLogSignature: String?
+    private var lastMCPLogSignature: String?
+    private var permissionRules: [String: [String: Bool]] = [:]
+    private var permissionsSignature: String?
     private let base = PrivateStorage.defaultStateDir
 
     var autoStartService: Bool {
@@ -205,26 +236,61 @@ final class DockController: ObservableObject {
         let defaultRoot = UserDefaults.standard.string(forKey: "authorizedRoot")
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Coding").path
         roots = [defaultRoot]
-        timer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
-        }
         refresh()
     }
 
+    func setRefreshTimerActive(_ active: Bool) {
+        if active {
+            refresh()
+            guard timer == nil else { return }
+            timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refresh() }
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
     func refresh() {
-        isRunning = commandService?.isRunning == true
-        if isRunning {
-            isStarting = false
-            status = "本机服务运行中 (:\(commandService?.boundPort ?? 18766))"
+        let running = commandService?.isRunning == true
+        if isRunning != running {
+            isRunning = running
+        }
+        let newStatus: String
+        if running {
+            if isStarting { isStarting = false }
+            newStatus = "本机服务运行中 (:\(commandService?.boundPort ?? 18766))"
         } else if !isStarting {
-            status = "本机服务已停止"
+            newStatus = "本机服务已停止"
+        } else {
+            newStatus = status
+        }
+        if status != newStatus {
+            status = newStatus
         }
         refreshLogs()
         refreshConnection()
+        refreshPermissions()
+    }
+
+    private func fileSignature(_ url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(size)-\(mtime)"
     }
 
     private func refreshLogs() {
         let path = base.appendingPathComponent("request-log.jsonl")
+        let signature = fileSignature(path)
+        guard signature != lastRequestLogSignature else { return }
+        lastRequestLogSignature = signature
+        guard signature != nil else {
+            records = []
+            logWarning = ""
+            return
+        }
         do {
             let content = try String(contentsOf: path, encoding: .utf8)
             var invalidLines = 0
@@ -245,10 +311,26 @@ final class DockController: ObservableObject {
         }
     }
 
+    private func readTail(_ url: URL, maxBytes: Int = 64 * 1024) -> String? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        let size = (try? fh.seekToEnd()) ?? 0
+        let start = size > UInt64(maxBytes) ? size - UInt64(maxBytes) : 0
+        try? fh.seek(toOffset: start)
+        var data = (try? fh.readToEnd()) ?? Data()
+        if start > 0, let newline = data.firstIndex(of: 0x0A) {
+            data = Data(data[data.index(after: newline)...])
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     private func refreshConnection() {
         let path = base.appendingPathComponent("mcp.log")
-        guard let content = try? String(contentsOf: path, encoding: .utf8) else {
-            connectionStatus = .never
+        let signature = fileSignature(path)
+        guard signature != lastMCPLogSignature else { return }
+        lastMCPLogSignature = signature
+        guard signature != nil, let content = readTail(path) else {
+            if connectionStatus != .never { connectionStatus = .never }
             return
         }
         var latest: ConnectionStatus?
@@ -259,14 +341,29 @@ final class DockController: ObservableObject {
                 latest = .disconnected
             }
         }
-        connectionStatus = latest ?? .never
+        let nextStatus = latest ?? .never
+        if connectionStatus != nextStatus {
+            connectionStatus = nextStatus
+        }
+    }
+
+    private func refreshPermissions() {
+        let path = base.appendingPathComponent("permissions.json")
+        let signature = fileSignature(path)
+        guard signature != permissionsSignature else { return }
+        permissionsSignature = signature
+        if let data = try? Data(contentsOf: path),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let rules = object["always_allow"] as? [String: [String: Bool]] {
+            permissionRules = rules
+        } else {
+            permissionRules = [:]
+        }
     }
 
     private func permission(cwd: String, executable: String) -> Bool {
-        guard let data = try? Data(contentsOf: base.appendingPathComponent("permissions.json")),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rules = object["always_allow"] as? [String: [String: Bool]] else { return false }
-        return rules[cwd]?[executable] == true
+        if permissionsSignature == nil { refreshPermissions() }
+        return permissionRules[cwd]?[executable] == true
     }
 
     func grantPermission(for record: CommandLog) {
@@ -285,6 +382,8 @@ final class DockController: ObservableObject {
                 let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
                 try PrivateStorage.writePrivateData(data, to: path)
             }
+            permissionsSignature = nil
+            refreshPermissions()
             objectWillChange.send()
         } catch {
             status = "追加永久授权失败：\(error.localizedDescription)"
@@ -305,6 +404,8 @@ final class DockController: ObservableObject {
                 let encoded = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
                 try PrivateStorage.writePrivateData(encoded, to: path)
             }
+            permissionsSignature = nil
+            refreshPermissions()
             objectWillChange.send()
         } catch {
             status = "撤销授权失败：\(error.localizedDescription)"
@@ -896,9 +997,15 @@ struct RootView: View {
 
                     VStack(alignment: .leading, spacing: 2) {
                         HStack(alignment: .center, spacing: 8) {
-                            Text("Gemini Helper")
-                                .font(.title3.weight(.semibold))
-                                .lineLimit(1)
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("Gemini Helper")
+                                    .font(.title3.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(AppVersion.display)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                             Button {
                                 if controller.activeTab == .command {
                                     let wrapper = PrivateStorage.defaultStateDir.appendingPathComponent("gemini-helper-bridge").path
@@ -1313,8 +1420,54 @@ struct RootView: View {
 
 // MARK: - Command Approval Floating Glass Dialog
 
+struct HighRiskPulseBorder: View {
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 1.0 / 20.0)) { context in
+            let pulse = (sin(context.date.timeIntervalSinceReferenceDate * 4.5) + 1.0) * 0.5
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.red.opacity(0.22 + 0.50 * pulse), lineWidth: 5 + 3 * pulse)
+                    .blur(radius: 4 + 4 * pulse)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color.red.opacity(0.32 + 0.68 * pulse), lineWidth: 2.2 + 1.8 * pulse)
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+    }
+}
+
+@MainActor
+final class ApprovalCountdown: ObservableObject {
+    @Published var remainingSeconds: Int?
+    private var timer: Timer?
+
+    func start(seconds: Int = 5, onExpire: @escaping @MainActor () -> Void) {
+        cancel()
+        remainingSeconds = seconds
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, let current = self.remainingSeconds else { return }
+                if current <= 1 {
+                    self.cancel()
+                    onExpire()
+                } else {
+                    self.remainingSeconds = current - 1
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+        remainingSeconds = nil
+    }
+}
+
 struct ApprovalView: View {
     let pending: PendingCommand
+    @ObservedObject var countdown: ApprovalCountdown
     let decide: (String) -> Void
     @Environment(\.colorScheme) private var colorScheme
 
@@ -1465,8 +1618,9 @@ struct ApprovalView: View {
                         Button {
                             decide("allow_once")
                         } label: {
-                            Label("允许一次", systemImage: "checkmark")
-                                .font(.callout.weight(.medium))
+                            let title = countdown.remainingSeconds.map { "允许一次 (\($0)s)" } ?? "允许一次"
+                            Label(title, systemImage: "checkmark")
+                                .font(.callout.weight(.medium).monospacedDigit())
                         }
                         .liquidGlassButton(prominent: true)
                         .keyboardShortcut(.defaultAction)
@@ -1481,18 +1635,7 @@ struct ApprovalView: View {
         .background(LiquidGlassBackdropLayer())
         .overlay {
             if pending.isHighRisk {
-                TimelineView(.animation) { context in
-                    let pulse = (sin(context.date.timeIntervalSinceReferenceDate * 4.5) + 1.0) * 0.5
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.red.opacity(0.22 + 0.50 * pulse), lineWidth: 5 + 3 * pulse)
-                            .blur(radius: 4 + 4 * pulse)
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(Color.red.opacity(0.32 + 0.68 * pulse), lineWidth: 2.2 + 1.8 * pulse)
-                    }
-                    .ignoresSafeArea()
-                    .allowsHitTesting(false)
-                }
+                HighRiskPulseBorder()
             }
         }
     }
@@ -1764,18 +1907,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusSummaryItem: NSMenuItem!
     private var dockSummaryItem: NSMenuItem!
     private var window: NSWindow?
+    private var lastMainWindowFrame: NSRect?
     private var mcpLogWindow: NSWindow?
+    private var lastMCPLogWindowFrame: NSRect?
     private var approvalWindow: NSWindow?
+    private var approvalJobID: String?
+    private var approvalCountdown: ApprovalCountdown?
     private var loginItem: NSMenuItem!
     private var serviceAutostartItem: NSMenuItem!
-    private var launchedAtLogin = false
     private var lastIconState: MenuBarIconState?
     private let controller = DockController()
     private let claudeDock = ClaudeDockController()
     private let mcpLogController = MCPLogController()
+    private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        launchedAtLogin = isLoginLaunch()
         installEditMenu()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -1793,6 +1939,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         loginItem = menu.addItem(withTitle: "登录时自动启动", action: #selector(toggleLoginItem), keyEquivalent: "")
         serviceAutostartItem = menu.addItem(withTitle: "自动启动双向通道", action: #selector(toggleServiceAutostart), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
+        let versionItem = menu.addItem(withTitle: "版本 \(AppVersion.display)", action: nil, keyEquivalent: "")
+        versionItem.isEnabled = false
         menu.addItem(withTitle: "退出 Gemini Helper", action: #selector(quit), keyEquivalent: "q")
         self.menu = menu
 
@@ -1801,10 +1949,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.action = #selector(statusItemClicked)
         statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
-        Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.updatePresentation() }
-        }
-        if !launchedAtLogin { openWindow() }
+        controller.objectWillChange
+            .merge(with: claudeDock.objectWillChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor in self?.updatePresentation() }
+            }
+            .store(in: &cancellables)
+        updatePresentation()
         if controller.autoStartService {
             controller.start()
             claudeDock.start()
@@ -1812,8 +1964,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        closeApprovalWindow()
         controller.stop()
         claudeDock.stop()
+    }
+
+    private func closeApprovalWindow() {
+        approvalCountdown?.cancel()
+        approvalCountdown = nil
+        approvalJobID = nil
+        approvalWindow?.close()
+        approvalWindow = nil
     }
 
     private func applyStatusIcon(state: MenuBarIconState) {
@@ -1823,20 +1984,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.imagePosition = .imageOnly
         switch state {
         case .running:
-            statusItem.button?.toolTip = "Gemini Helper · 通道运行中"
+            statusItem.button?.toolTip = "Gemini Helper \(AppVersion.display) · 通道运行中"
         case .stopped:
-            statusItem.button?.toolTip = "Gemini Helper · 通道已停止"
+            statusItem.button?.toolTip = "Gemini Helper \(AppVersion.display) · 通道已停止"
         case .pending:
-            statusItem.button?.toolTip = "Gemini Helper · 有命令等待审核"
+            statusItem.button?.toolTip = "Gemini Helper \(AppVersion.display) · 有命令等待审核"
         }
-    }
-
-    private func isLoginLaunch() -> Bool {
-        guard let event = NSAppleEventManager.shared().currentAppleEvent,
-              event.eventClass == AEEventClass(kCoreEventClass),
-              event.eventID == AEEventID(kAEOpenApplication) else { return false }
-        return event.paramDescriptor(forKeyword: keyAEPropData)?
-            .paramDescriptor(forKeyword: keyAELaunchedAsLogInItem) != nil
     }
 
     private func updateMenuState() {
@@ -1886,20 +2039,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             state = .stopped
         }
         applyStatusIcon(state: state)
-        statusSummaryItem.title = controller.isRunning ? "● \(controller.status)" : "○ \(controller.status)"
-        dockSummaryItem.title = claudeDock.isRunning ? "● \(claudeDock.statusText)" : "○ \(claudeDock.statusText)"
+        let statusTitle = controller.isRunning ? "● \(controller.status)" : "○ \(controller.status)"
+        if statusSummaryItem.title != statusTitle { statusSummaryItem.title = statusTitle }
+        let dockTitle = claudeDock.isRunning ? "● \(claudeDock.statusText)" : "○ \(claudeDock.statusText)"
+        if dockSummaryItem.title != dockTitle { dockSummaryItem.title = dockTitle }
 
         guard let pending = controller.pending else {
-            approvalWindow?.close()
-            approvalWindow = nil
+            closeApprovalWindow()
             return
         }
-        guard approvalWindow == nil else { return }
-        let view = ApprovalView(pending: pending) { [weak self] action in
-            guard let self, self.controller.decide(action, pending: pending) else { return }
-            self.approvalWindow?.close()
-            self.approvalWindow = nil
+        if approvalWindow != nil {
+            if approvalJobID == pending.job_id { return }
+            closeApprovalWindow()
         }
+        let countdown = ApprovalCountdown()
+        let handleDecision: (String) -> Void = { [weak self] action in
+            guard let self else { return }
+            self.approvalCountdown?.cancel()
+            guard self.controller.decide(action, pending: pending) else { return }
+            self.closeApprovalWindow()
+        }
+        if !pending.isHighRisk {
+            countdown.start(seconds: 5) {
+                handleDecision("allow_once")
+            }
+        }
+        approvalCountdown = countdown
+        approvalJobID = pending.job_id
+        let view = ApprovalView(pending: pending, countdown: countdown, decide: handleDecision)
         let hosting = NSHostingController(rootView: view)
         hosting.safeAreaRegions = []
         hosting.sizingOptions = []
@@ -1931,7 +2098,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         newWindow.isMovableByWindowBackground = true
         newWindow.isOpaque = false
         newWindow.backgroundColor = .clear
-        newWindow.level = .floating
+        newWindow.level = .statusBar
         newWindow.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         newWindow.isReleasedWhenClosed = false
         newWindow.setContentSize(size)
@@ -1940,12 +2107,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApplication.shared.activate(ignoringOtherApps: true)
         newWindow.makeKeyAndOrderFront(nil)
         newWindow.orderFrontRegardless()
+        // 新审批出现时响一声，避免用户没看到弹窗而超时
+        NSSound(named: "Ping")?.play()
     }
 
     private func installEditMenu() {
         let mainMenu = NSMenu()
 
         let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 Gemini Helper", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "隐藏 Gemini Helper", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "退出 Gemini Helper", action: #selector(quit), keyEquivalent: "q")
@@ -1998,12 +2169,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             newWindow.isOpaque = false
             newWindow.backgroundColor = .clear
             newWindow.minSize = NSSize(width: 820, height: 500)
-            newWindow.setContentSize(NSSize(width: 960, height: 580))
+            if let savedFrame = lastMainWindowFrame {
+                newWindow.setFrame(savedFrame, display: false)
+            } else {
+                newWindow.setContentSize(NSSize(width: 960, height: 580))
+                newWindow.center()
+            }
             newWindow.isReleasedWhenClosed = false
             newWindow.delegate = self
-            newWindow.center()
             window = newWindow
         }
+        controller.setRefreshTimerActive(true)
+        claudeDock.setEnvironmentRefreshActive(true)
         NSApplication.shared.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -2021,10 +2198,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             newWindow.isOpaque = false
             newWindow.backgroundColor = .clear
             newWindow.minSize = NSSize(width: 560, height: 320)
-            newWindow.setContentSize(NSSize(width: 760, height: 460))
+            if let savedFrame = lastMCPLogWindowFrame {
+                newWindow.setFrame(savedFrame, display: false)
+            } else {
+                newWindow.setContentSize(NSSize(width: 760, height: 460))
+                newWindow.center()
+            }
             newWindow.isReleasedWhenClosed = false
             newWindow.delegate = self
-            newWindow.center()
             mcpLogWindow = newWindow
         }
         mcpLogController.startTailing()
@@ -2034,10 +2215,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
-        if (notification.object as? NSWindow) === mcpLogWindow {
+        let closingWindow = notification.object as? NSWindow
+        if closingWindow === window {
+            lastMainWindowFrame = closingWindow?.frame
+            controller.setRefreshTimerActive(false)
+            claudeDock.setEnvironmentRefreshActive(false)
+        } else if closingWindow === mcpLogWindow {
+            lastMCPLogWindowFrame = closingWindow?.frame
             mcpLogController.stopTailing()
         }
         Task { @MainActor in
+            if let closingWindow, closingWindow === self.window {
+                closingWindow.delegate = nil
+                closingWindow.contentViewController = nil
+                self.window = nil
+            } else if let closingWindow, closingWindow === self.mcpLogWindow {
+                closingWindow.delegate = nil
+                closingWindow.contentViewController = nil
+                self.mcpLogWindow = nil
+            }
             try? await Task.sleep(nanoseconds: 100_000_000)
             let hasVisibleMain = window?.isVisible == true || window?.isMiniaturized == true
             let hasVisibleLog = mcpLogWindow?.isVisible == true || mcpLogWindow?.isMiniaturized == true

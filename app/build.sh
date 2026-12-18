@@ -3,6 +3,16 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 INSTALL="/Applications/Gemini Helper.app"
+APP_VERSION="0.4.0"
+BUILD_NUMBER_FILE="$ROOT/build_number"
+CURRENT_BUILD=0
+if [[ -f "$BUILD_NUMBER_FILE" ]]; then
+  RAW_BUILD="$(tr -d '[:space:]' < "$BUILD_NUMBER_FILE")"
+  if [[ "$RAW_BUILD" =~ ^[0-9]+$ ]]; then
+    CURRENT_BUILD="$RAW_BUILD"
+  fi
+fi
+BUILD_NUMBER=$((CURRENT_BUILD + 1))
 IDENTITY="Gemini Helper Local Code Signing"
 KEYCHAIN="$HOME/Library/Keychains/login.keychain-db"
 WORK="$(mktemp -d /Applications/.gemini-helper-build.XXXXXX)"
@@ -14,7 +24,8 @@ cleanup() {
   status=$?
   if [[ "$status" -ne 0 && -e "$BACKUP" ]]; then
     if [[ -e "$INSTALL" ]]; then
-      mv "$INSTALL" "$WORK/failed-install.app"
+      mkdir -p "$WORK/failed"
+      mv "$INSTALL" "$WORK/failed/Gemini Helper.app"
     fi
     mv "$BACKUP" "$INSTALL"
     printf '安装失败，已恢复原有 App。\n' >&2
@@ -70,7 +81,7 @@ xcrun swiftc -O -whole-module-optimization \
   -o "$APP/Contents/MacOS/GeminiHelperBridge"
 strip -x "$APP/Contents/MacOS/GeminiHelperBridge"
 
-cat > "$APP/Contents/Info.plist" <<'EOF'
+cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -80,7 +91,8 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
   <key>CFBundleExecutable</key><string>GeminiHelper</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.4.0</string>
+  <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
+  <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
 </dict>
@@ -150,7 +162,8 @@ else
 fi
 chmod 755 "$WRAPPER"
 
-printf '已安装：%s\n' "$INSTALL"
+printf '%s\n' "$BUILD_NUMBER" > "$BUILD_NUMBER_FILE"
+printf '已安装：%s (v%s (%s))\n' "$INSTALL" "$APP_VERSION" "$BUILD_NUMBER"
 printf 'Gemini 本地 MCP 命令：%s\n' "$WRAPPER"
 trap - EXIT
 rm -rf "$WORK"

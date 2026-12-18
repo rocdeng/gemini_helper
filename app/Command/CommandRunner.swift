@@ -26,7 +26,7 @@ struct PendingCommandRequest: Codable, Sendable {
         if can_always_allow == false { return false }
         return !Self.alwaysAllowBlockedCommands.contains(programName)
     }
-    var isHighRisk: Bool { Self.highRiskCommands.contains(programName) }
+    var isHighRisk: Bool { can_always_allow == false || Self.highRiskCommands.contains(programName) }
 }
 
 enum CommandToolError: Error, LocalizedError {
@@ -41,11 +41,84 @@ enum CommandToolError: Error, LocalizedError {
     }
 }
 
+/// 一次 host_run_command 调用解析后的参数，审批与执行前使用。
+struct PreparedCommand {
+    let jobID: String
+    let command: String
+    let args: [String]
+    let executablePath: String
+    let cwd: String
+    let timeoutSec: Double
+}
+
+/// 工具调用的结果。isError 为 true 时 payload 含 error 字段。
+struct CommandOutcome {
+    let payload: [String: Any]
+    let isError: Bool
+}
+
+/// 单次命令任务。审批与执行在后台完成，调用方只等待有限时间，超时则返回 pending 由 Gemini 轮询。
+final class CommandJob: @unchecked Sendable {
+    let id: String
+    private let cond = NSCondition()
+    private var state = "queued"
+    private var outcome: CommandOutcome?
+    private var finishedAt: Date?
+
+    init(id: String) {
+        self.id = id
+    }
+
+    var currentState: String {
+        cond.lock()
+        defer { cond.unlock() }
+        return state
+    }
+
+    func setState(_ newState: String) {
+        cond.lock()
+        defer { cond.unlock() }
+        if outcome == nil {
+            state = newState
+        }
+    }
+
+    func complete(_ result: CommandOutcome) {
+        cond.lock()
+        defer { cond.unlock() }
+        outcome = result
+        state = "done"
+        finishedAt = Date()
+        cond.broadcast()
+    }
+
+    func isExpired(before cutoff: Date) -> Bool {
+        cond.lock()
+        defer { cond.unlock() }
+        guard let finishedAt else { return false }
+        return finishedAt < cutoff
+    }
+
+    /// 等待结果直到 deadline。仍未完成时返回 nil。
+    func wait(until deadline: Date) -> CommandOutcome? {
+        cond.lock()
+        defer { cond.unlock() }
+        while outcome == nil {
+            if !cond.wait(until: deadline) { break }
+        }
+        return outcome
+    }
+}
+
 final class CommandRunner: @unchecked Sendable {
     static let maxOutputChars = 64_000
     static let defaultTimeoutSec: Double = 120
     static let maxTimeoutSec: Double = 3600
     static let approvalTimeoutSec: Double = 300
+    /// 单次 host_run_command 或 host_command_result 调用最多阻塞的秒数。Gemini 对 MCP 工具调用有约 20 秒上限，必须留出余量。
+    static let inlineWaitSec: Double = 12
+    /// 已完成任务的保留时长，超过后可被轮询查询到的结果会被清理。
+    static let jobRetentionSec: TimeInterval = 1800
     static var searchPaths: [String] {
         [
             "/opt/homebrew/bin",
@@ -61,7 +134,7 @@ final class CommandRunner: @unchecked Sendable {
     static let toolsSchema: [[String: Any]] = [
         [
             "name": "host_run_command",
-            "description": "在宿主机的真实用户环境（不是 Gemini 沙箱）中执行本机命令，默认需要用户审批。适合 git、gh、访问 Keychain 凭据等需要本机登录态的命令；不要用 Gemini 自带的 run_command 代替。查询当前目录时可省略 command，默认执行 pwd。不使用 shell，返回真实退出码、stdout 和 stderr。",
+            "description": "在宿主机的真实用户环境（不是 Gemini 沙箱）中执行本机命令。删除文件、提权、磁盘操作这类破坏性命令需要用户审批，其余命令自动执行。适合 git、gh、访问 Keychain 凭据等需要本机登录态的命令；不要用 Gemini 自带的 run_command 代替。查询当前目录时可省略 command，默认执行 pwd。不使用 shell，返回真实退出码、stdout 和 stderr。调用后最多等待约 12 秒，若返回 status=pending，必须接着调用 host_command_result 并传入 job_id，直到 status=done。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -73,12 +146,27 @@ final class CommandRunner: @unchecked Sendable {
                 "required": ["cwd"],
             ],
             "annotations": ["readOnlyHint": false, "destructiveHint": true],
-        ]
+        ],
+        [
+            "name": "host_command_result",
+            "description": "查询 host_run_command 返回的 job_id 的执行结果。status=pending 时隔一会儿再次调用；status=done 时返回退出码、stdout 和 stderr。",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "job_id": ["type": "string", "description": "host_run_command 返回的 job_id"],
+                    "wait_sec": ["type": "number", "description": "本次最多等待秒数，默认 10，最大 12"],
+                ],
+                "required": ["job_id"],
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false],
+        ],
     ]
 
     let roots: [URL]
     let stateDir: URL
     let approvalTimeout: TimeInterval
+    /// 单次工具调用最多阻塞的秒数，超过后返回 pending。测试中可调小。
+    let inlineWait: TimeInterval
 
     /// Called on an arbitrary thread when a new command needs user approval (or nil when cleared).
     var onPendingChanged: (@Sendable (PendingCommandRequest?) -> Void)?
@@ -87,6 +175,8 @@ final class CommandRunner: @unchecked Sendable {
 
     private let processLock = NSLock()
     private var activePGIDs: [String: pid_t] = [:]
+    private let permissionCacheLock = NSLock()
+    private var permissionCache: (signature: String, rules: [String: [String: Bool]])?
 
     private let approvalSerialQueue = DispatchQueue(label: "com.geminihelper.command.approval")
     private let decisionLock = NSLock()
@@ -94,11 +184,14 @@ final class CommandRunner: @unchecked Sendable {
     private var currentDecision: String?
     private var currentSemaphore: DispatchSemaphore?
     private var stopping = false
+    private let jobsLock = NSLock()
+    private var jobs: [String: CommandJob] = [:]
 
     init(
         roots: [String],
         stateDir: URL = PrivateStorage.defaultStateDir,
-        approvalTimeout: TimeInterval = CommandRunner.approvalTimeoutSec
+        approvalTimeout: TimeInterval = CommandRunner.approvalTimeoutSec,
+        inlineWait: TimeInterval = CommandRunner.inlineWaitSec
     ) throws {
         let fm = FileManager.default
         let resolved = roots.map { raw -> URL in
@@ -117,6 +210,7 @@ final class CommandRunner: @unchecked Sendable {
         self.roots = resolved
         self.stateDir = stateDir
         self.approvalTimeout = approvalTimeout
+        self.inlineWait = inlineWait
     }
 
     func resolveExecutable(_ command: String) throws -> String {
@@ -158,21 +252,41 @@ final class CommandRunner: @unchecked Sendable {
         return resolved
     }
 
+    private func permissionsSignature(_ url: URL) -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path) else { return "missing" }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(size)-\(mtime)"
+    }
+
     func isCommandAllowed(cwd: String, executable: String) -> Bool {
         let name = URL(fileURLWithPath: executable).lastPathComponent
         if PendingCommandRequest.alwaysAllowBlockedCommands.contains(name) {
             return false
         }
         let permURL = stateDir.appendingPathComponent("permissions.json")
+        let signature = permissionsSignature(permURL)
+        permissionCacheLock.lock()
+        if let cached = permissionCache, cached.signature == signature {
+            let allowed = cached.rules[cwd]?[executable] == true
+            permissionCacheLock.unlock()
+            return allowed
+        }
+        permissionCacheLock.unlock()
         let lockURL = stateDir.appendingPathComponent("permissions.lock")
-        return (try? PrivateStorage.withFileLock(lockURL, shared: true) {
+        let readRules: () throws -> [String: [String: Bool]] = {
             guard let data = try? Data(contentsOf: permURL),
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let rules = obj["always_allow"] as? [String: [String: Bool]] else {
-                return false
+                return [String: [String: Bool]]()
             }
-            return rules[cwd]?[executable] == true
-        }) ?? false
+            return rules
+        }
+        let rules: [String: [String: Bool]] = (try? PrivateStorage.withFileLock(lockURL, shared: true, body: readRules)) ?? [:]
+        permissionCacheLock.lock()
+        permissionCache = (signature, rules)
+        permissionCacheLock.unlock()
+        return rules[cwd]?[executable] == true
     }
 
     func saveCommandPermission(cwd: String, executable: String) {
@@ -193,6 +307,9 @@ final class CommandRunner: @unchecked Sendable {
             let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys])
             try PrivateStorage.writePrivateData(data, to: permURL)
         }
+        permissionCacheLock.lock()
+        permissionCache = nil
+        permissionCacheLock.unlock()
     }
 
     func submitDecision(jobID: String, action: String) -> Bool {
@@ -207,10 +324,8 @@ final class CommandRunner: @unchecked Sendable {
         return true
     }
 
-    private func approveCommand(command: String, executable: String, args: [String], cwd: String) throws -> String {
-        let jobID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
-        let programName = URL(fileURLWithPath: executable).lastPathComponent
-        let canAlways = !PendingCommandRequest.alwaysAllowBlockedCommands.contains(programName)
+    private func approveCommand(jobID: String, command: String, executable: String, args: [String], cwd: String) throws -> String {
+        let canAlways = false  // 需要审批的都是破坏性命令，不提供「始终允许」，每次逐个确认
 
         return try approvalSerialQueue.sync {
             decisionLock.lock()
@@ -274,7 +389,8 @@ final class CommandRunner: @unchecked Sendable {
         }
     }
 
-    func run(arguments: inout [String: Any]) throws -> [String: Any] {
+    /// 解析并校验参数，不执行命令。
+    func prepare(arguments: [String: Any]) throws -> PreparedCommand {
         let commandObj = arguments["command"] ?? "/bin/pwd"
         guard let command = commandObj as? String, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CommandToolError.invalid("command 必须是非空字符串")
@@ -301,47 +417,158 @@ final class CommandRunner: @unchecked Sendable {
         }
 
         let jobID = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
-        let approval: String
-        if isCommandAllowed(cwd: cwdURL.path, executable: executablePath) {
-            approval = "remembered"
-        } else {
-            approval = try approveCommand(command: command, executable: executablePath, args: rawArgs, cwd: cwdURL.path)
-        }
-        arguments["approval"] = approval
-
-        let execResult = try executeProcessInGroup(
+        return PreparedCommand(
             jobID: jobID,
-            executablePath: executablePath,
+            command: command,
             args: rawArgs,
+            executablePath: executablePath,
             cwd: cwdURL.path,
             timeoutSec: timeoutSec
         )
+    }
 
-        PrivateStorage.logMCP(
-            component: "server",
-            message: "命令完成 job=\(jobID) exit=\(execResult.exitCode) timeout=\(execResult.timedOut) approval=\(approval) cmd=\(command) cwd=\(cwdURL.path)",
-            stateDir: stateDir
-        )
+    /// 破坏性命令（L4）判定：只有删除文件、磁盘操作、提权这类命令需要人工审批，其余命令自动执行。
+    /// 判定基于命令名和参数文本，是启发式规则：解释器内部用未列出的 API 删除文件时无法识别，文件访问范围仍受授权目录限制。
+    static func isDestructive(executablePath: String, args: [String]) -> Bool {
+        let name = URL(fileURLWithPath: executablePath).lastPathComponent
+        if PendingCommandRequest.highRiskCommands.contains(name) { return true }
+        // shell、解释器参数中的删除语句，如 bash -c "rm -f x"、python3 -c "shutil.rmtree(...)"
+        let text = ([name] + args).joined(separator: " ")
+        return text.range(of: destructiveTextPattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
 
-        let stdoutTruncated = execResult.stdout.count > Self.maxOutputChars
-        let stderrTruncated = execResult.stderr.count > Self.maxOutputChars
-        let stdoutTail = stdoutTruncated ? String(execResult.stdout.suffix(Self.maxOutputChars)) : execResult.stdout
-        let stderrTail = stderrTruncated ? String(execResult.stderr.suffix(Self.maxOutputChars)) : execResult.stderr
+    private static let destructiveTextPattern = #"(^|[^\w-])(rm|rmdir|shred|sudo|su|dd|diskutil|mkfs|shutdown|reboot|unlink|rmtree|removeItem|rmSync|unlinkSync)(?![\w-])|os\.(remove|unlink|rmdir)\b|find\b.*-delete"#
 
-        return [
-            "job_id": jobID,
-            "command": command,
-            "args": rawArgs,
-            "cwd": cwdURL.path,
-            "executable": executablePath,
-            "approval": approval,
-            "exit_code": execResult.exitCode,
-            "timed_out": execResult.timedOut,
-            "stdout": stdoutTail,
-            "stderr": stderrTail,
-            "stdout_truncated": stdoutTruncated,
-            "stderr_truncated": stderrTruncated,
-        ]
+    /// 同步审批并执行，供后台线程调用。进度通过 job 状态暴露，结果以 CommandOutcome 返回，不抛出。
+    private func execute(_ p: PreparedCommand, job: CommandJob) -> CommandOutcome {
+        do {
+            let approval: String
+            if Self.isDestructive(executablePath: p.executablePath, args: p.args) {
+                job.setState("awaiting_approval")
+                approval = try approveCommand(
+                    jobID: p.jobID,
+                    command: p.command,
+                    executable: p.executablePath,
+                    args: p.args,
+                    cwd: p.cwd
+                )
+            } else {
+                approval = "auto"
+            }
+            job.setState("running")
+
+            let execResult = try executeProcessInGroup(
+                jobID: p.jobID,
+                executablePath: p.executablePath,
+                args: p.args,
+                cwd: p.cwd,
+                timeoutSec: p.timeoutSec
+            )
+
+            PrivateStorage.logMCP(
+                component: "server",
+                message: "命令完成 job=\(p.jobID) exit=\(execResult.exitCode) timeout=\(execResult.timedOut) approval=\(approval) cmd=\(p.command) cwd=\(p.cwd)",
+                stateDir: stateDir
+            )
+
+            let stdoutTruncated = execResult.stdout.count > Self.maxOutputChars
+            let stderrTruncated = execResult.stderr.count > Self.maxOutputChars
+            let stdoutTail = stdoutTruncated ? String(execResult.stdout.suffix(Self.maxOutputChars)) : execResult.stdout
+            let stderrTail = stderrTruncated ? String(execResult.stderr.suffix(Self.maxOutputChars)) : execResult.stderr
+
+            return CommandOutcome(payload: [
+                "job_id": p.jobID,
+                "status": "done",
+                "command": p.command,
+                "args": p.args,
+                "cwd": p.cwd,
+                "executable": p.executablePath,
+                "approval": approval,
+                "exit_code": execResult.exitCode,
+                "timed_out": execResult.timedOut,
+                "stdout": stdoutTail,
+                "stderr": stderrTail,
+                "stdout_truncated": stdoutTruncated,
+                "stderr_truncated": stderrTruncated,
+            ], isError: false)
+        } catch let CommandToolError.approval(msg, approval, executable, cwd) {
+            var payload: [String: Any] = ["job_id": p.jobID, "status": "done", "error": msg, "approval": approval]
+            if let executable { payload["executable"] = executable }
+            if let cwd { payload["cwd"] = cwd }
+            return CommandOutcome(payload: payload, isError: true)
+        } catch {
+            return CommandOutcome(
+                payload: ["job_id": p.jobID, "status": "done", "error": error.localizedDescription],
+                isError: true
+            )
+        }
+    }
+
+    /// 登记任务并在后台开始审批与执行。
+    private func startJob(_ p: PreparedCommand) -> CommandJob {
+        let job = CommandJob(id: p.jobID)
+        jobsLock.lock()
+        let cutoff = Date().addingTimeInterval(-Self.jobRetentionSec)
+        jobs = jobs.filter { !$0.value.isExpired(before: cutoff) }
+        jobs[p.jobID] = job
+        jobsLock.unlock()
+        DispatchQueue.global(qos: .userInitiated).async {
+            job.complete(self.execute(p, job: job))
+        }
+        return job
+    }
+
+    private func findJob(_ id: String) -> CommandJob? {
+        jobsLock.lock()
+        defer { jobsLock.unlock() }
+        return jobs[id]
+    }
+
+    /// 等待至多 seconds 秒。未完成则返回 pending，由 Gemini 随后调用 host_command_result 轮询。
+    private func awaitOutcome(_ job: CommandJob, seconds: TimeInterval) -> CommandOutcome {
+        if let done = job.wait(until: Date().addingTimeInterval(seconds)) {
+            return done
+        }
+        let state = job.currentState
+        let hint = state == "awaiting_approval" ? "正在等待用户在 Gemini Helper 中批准" : "命令正在执行"
+        return CommandOutcome(payload: [
+            "job_id": job.id,
+            "status": "pending",
+            "state": state,
+            "message": "\(hint)。请调用 host_command_result，参数 job_id=\(job.id)，直到 status 变为 done。",
+        ], isError: false)
+    }
+
+    /// host_run_command：启动任务，最多等待 inlineWait 秒。
+    private func startCommand(arguments: [String: Any]) throws -> CommandOutcome {
+        let prepared = try prepare(arguments: arguments)
+        let job = startJob(prepared)
+        return awaitOutcome(job, seconds: inlineWait)
+    }
+
+    /// host_command_result：轮询任务结果，单次等待不超过 inlineWait 秒。
+    private func commandResult(arguments: [String: Any]) throws -> CommandOutcome {
+        guard let jobID = arguments["job_id"] as? String, !jobID.isEmpty else {
+            throw CommandToolError.invalid("job_id 必须是非空字符串")
+        }
+        guard let job = findJob(jobID) else {
+            throw CommandToolError.invalid("未找到 job_id=\(jobID)，任务可能已超过保留时间")
+        }
+        let requested = (arguments["wait_sec"] as? NSNumber)?.doubleValue ?? 10
+        return awaitOutcome(job, seconds: min(max(requested, 0), inlineWait))
+    }
+
+    /// 同步执行并阻塞到命令结束，不设等待上限。供测试与内部调用。
+    func run(arguments: inout [String: Any]) throws -> [String: Any] {
+        let prepared = try prepare(arguments: arguments)
+        let job = startJob(prepared)
+        guard let outcome = job.wait(until: .distantFuture) else {
+            throw CommandToolError.invalid("命令未返回结果")
+        }
+        if outcome.isError {
+            throw CommandToolError.invalid(outcome.payload["error"] as? String ?? "命令失败")
+        }
+        return outcome.payload
     }
 
     private struct ProcessExecResult {
@@ -480,6 +707,7 @@ final class CommandRunner: @unchecked Sendable {
     }
 
     private static func readAllFD(_ fd: Int32) -> Data {
+        let maxBytes = 256 * 1024
         var out = Data()
         var buf = [UInt8](repeating: 0, count: 8192)
         while true {
@@ -490,7 +718,11 @@ final class CommandRunner: @unchecked Sendable {
             }
             if n == 0 { break }
             out.append(contentsOf: buf[0..<n])
+            if out.count > maxBytes * 2 {
+                out = Data(out.suffix(maxBytes))
+            }
         }
+        if out.count > maxBytes { out = Data(out.suffix(maxBytes)) }
         return out
     }
 
@@ -541,32 +773,28 @@ final class CommandRunner: @unchecked Sendable {
         }
         let name = params["name"] as? String ?? ""
         let rawArgs = params["arguments"] ?? [:]
-        guard var args = rawArgs as? [String: Any] else {
+        guard let argsObject = rawArgs as? [String: Any] else {
             return Self.rpcError(id: reqID, code: -32602, message: "arguments 必须是对象")
         }
-        guard name == "host_run_command" else {
+        let args = argsObject
+        guard name == "host_run_command" || name == "host_command_result" else {
             return Self.rpcError(id: reqID, code: -32601, message: "未知工具: \(name)")
         }
 
         let started = CFAbsoluteTimeGetCurrent()
-        let result: [String: Any]
+        let outcome: CommandOutcome
         do {
-            let payload = try run(arguments: &args)
-            result = Self.toolResult(payload, isError: false)
-        } catch let err as CommandToolError {
-            switch err {
-            case .approval(let msg, let approval, let executable, let cwd):
-                args["approval"] = approval
-                var payload: [String: Any] = ["error": msg, "approval": approval]
-                if let executable { payload["executable"] = executable }
-                if let cwd { payload["cwd"] = cwd }
-                result = Self.toolResult(payload, isError: true)
-            case .invalid(let msg):
-                result = Self.toolResult(["error": msg], isError: true)
+            if name == "host_command_result" {
+                outcome = try commandResult(arguments: args)
+            } else {
+                outcome = try startCommand(arguments: args)
             }
+        } catch let err as CommandToolError {
+            outcome = CommandOutcome(payload: ["error": err.errorDescription ?? ""], isError: true)
         } catch {
-            result = Self.toolResult(["error": error.localizedDescription], isError: true)
+            outcome = CommandOutcome(payload: ["error": error.localizedDescription], isError: true)
         }
+        let result = Self.toolResult(outcome.payload, isError: outcome.isError)
 
         let durationMS = Int(((CFAbsoluteTimeGetCurrent() - started) * 1000.0).rounded())
         PrivateStorage.logRequest(
@@ -616,6 +844,10 @@ final class CommandMCPService: @unchecked Sendable {
         let dirRef = stateDir
 
         let http = LocalHTTPServer(port: port, label: "com.geminihelper.command-mcp") { req in
+            // Streamable HTTP 客户端会尝试 GET /mcp 打开 SSE 流，本服务不提供，按规范返回 405 而不是 403
+            if req.path == "/mcp", req.method != "POST", req.header("authorization") == expectedAuth {
+                return LocalHTTPResponse(statusCode: 405, headers: ["Allow": "POST"], body: Data())
+            }
             guard req.method == "POST", req.path == "/mcp", req.header("authorization") == expectedAuth else {
                 PrivateStorage.logMCP(component: "server", message: "WARN 拒绝未授权 HTTP 请求 method=\(req.method) path=\(req.path)", stateDir: dirRef)
                 return .empty(statusCode: 403)
@@ -629,7 +861,9 @@ final class CommandMCPService: @unchecked Sendable {
                 return .json(["jsonrpc": "2.0", "id": NSNull(), "error": ["code": -32700, "message": "Invalid JSON"]])
             }
             if let method = json["method"] as? String, method == "initialize" || method == "tools/list" {
-                PrivateStorage.logMCP(component: "server", message: "收到 MCP 请求 method=\(method) id=\(json["id"] ?? "nil")", stateDir: dirRef)
+                // 记录 User-Agent，用来区分请求来自 stdio Bridge 还是 Gemini 直连 HTTP
+                let agent = req.header("user-agent") ?? "-"
+                PrivateStorage.logMCP(component: "server", message: "收到 MCP 请求 method=\(method) id=\(json["id"] ?? "nil") ua=\(agent)", stateDir: dirRef)
             }
             guard let resp = runnerRef.handleJSONRPC(json) else {
                 return .empty(statusCode: 202)

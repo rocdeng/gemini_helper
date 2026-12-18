@@ -20,10 +20,15 @@ private let logDateFormatter: DateFormatter = {
     return f
 }()
 
+private var logDirPrepared = false
+
 private func logBridge(_ message: String) {
     let dir = stateDir
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+    if !logDirPrepared {
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        logDirPrepared = true
+    }
     let logURL = dir.appendingPathComponent("mcp.log")
     if let attrs = try? FileManager.default.attributesOfItem(atPath: logURL.path),
        let size = (attrs[.size] as? NSNumber)?.int64Value,
@@ -192,7 +197,41 @@ private func writeJSONLine(_ obj: [String: Any]) -> Bool {
 signal(SIGPIPE, SIG_IGN)
 
 let pid = ProcessInfo.processInfo.processIdentifier
+let bridgeStartedAt = Date()
 logBridge("桥接进程启动 pid=\(pid)")
+
+// 统计本进程转发的请求数，退出日志里用于判断这次连接是否真的用过
+private let requestCountLock = NSLock()
+nonisolated(unsafe) private var forwardedRequestCount = 0
+
+private func noteForwardedRequest() {
+    requestCountLock.lock()
+    forwardedRequestCount += 1
+    requestCountLock.unlock()
+}
+
+private func bridgeLifetimeSummary() -> String {
+    requestCountLock.lock()
+    let count = forwardedRequestCount
+    requestCountLock.unlock()
+    let seconds = Int(Date().timeIntervalSince(bridgeStartedAt).rounded())
+    return "运行 \(seconds) 秒，转发 \(count) 个请求"
+}
+
+// Gemini 在每轮对话结束后会用信号终止 Bridge，这条路径不会走到 stdin 关闭的日志，单独记录。
+// SIGKILL 无法捕获，被它杀掉时日志里只会有启动、没有退出。
+private let signalNames: [Int32: String] = [SIGTERM: "SIGTERM", SIGINT: "SIGINT", SIGHUP: "SIGHUP"]
+nonisolated(unsafe) private var signalSources: [DispatchSourceSignal] = []
+for (signum, signame) in signalNames {
+    signal(signum, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: signum, queue: .global(qos: .utility))
+    source.setEventHandler {
+        logBridge("桥接被终止 pid=\(pid) signal=\(signame)，\(bridgeLifetimeSummary())（Gemini 主动结束本轮的 MCP 客户端，属正常行为）")
+        exit(0)
+    }
+    source.resume()
+    signalSources.append(source)
+}
 
 while let line = readLine(strippingNewline: true) {
     let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -214,6 +253,7 @@ while let line = readLine(strippingNewline: true) {
     let method = parsed["method"] as? String ?? "nil"
     let reqID = parsed["id"]
     let hasID = reqID != nil && !(reqID is NSNull)
+    noteForwardedRequest()
 
     do {
         let deadline = Date().addingTimeInterval(hasID ? startupRetrySeconds : 0)
@@ -248,4 +288,4 @@ while let line = readLine(strippingNewline: true) {
     }
 }
 
-logBridge("桥接已断开 pid=\(pid)（Gemini 已关闭连接，新开会话或重新发消息可恢复）")
+logBridge("桥接已断开 pid=\(pid)，\(bridgeLifetimeSummary())（Gemini 关闭了 stdin，属正常行为）")

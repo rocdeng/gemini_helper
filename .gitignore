@@ -11,3 +11,6 @@ app/Gemini Helper.app/
 
 # Agent 派活生成的任务交接文件（brief.md / result.md）
 .gemini-task/
+
+# 本地构建序号（app/build.sh 自动递增）
+app/build_number

@@ -1,5 +1,23 @@
 import Foundation
 
+/// 测试中跨线程传递 job_id 的小工具。
+final class TestBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String?
+
+    func set(_ newValue: String?) {
+        lock.lock()
+        defer { lock.unlock() }
+        value = newValue
+    }
+
+    func get() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+}
+
 @main
 struct TestRunner {
     nonisolated(unsafe) static var passedTests = 0
@@ -25,6 +43,12 @@ struct TestRunner {
         if failedTests == beforeFail {
             print("PASS \(name)")
         }
+    }
+
+    static func toolPayload(_ resp: [String: Any]?) -> [String: Any] {
+        let result = resp?["result"] as? [String: Any]
+        let text = ((result?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? "{}"
+        return (try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]) ?? [:]
     }
 
     static func httpPostJSON(url: URL, body: [String: Any], headers: [String: String] = [:]) throws -> (Int, Data) {
@@ -123,7 +147,7 @@ struct TestRunner {
             let res = try runner.run(arguments: &args)
             expect((res["exit_code"] as? Int32) == 0, "echo exit code 0")
             expect((res["stdout"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == "pure-swift-ok", "echo stdout matches")
-            expect((res["approval"] as? String) == "once", "approval recorded as once")
+            expect((res["approval"] as? String) == "auto", "non-destructive echo is executed automatically")
         }
 
         runTest("CommandMCPService JSON-RPC tool isolation & HTTP Bearer auth") {
@@ -139,7 +163,7 @@ struct TestRunner {
             let listResp = svc.runner.handleJSONRPC(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
             let tools = ((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
             let names = tools.compactMap { $0["name"] as? String }
-            expect(names == ["host_run_command"], "command channel must expose ONLY host_run_command, got \(names)")
+            expect(names == ["host_run_command", "host_command_result"], "command channel must expose ONLY host_run_command and host_command_result, got \(names)")
 
             let unknownResp = svc.runner.handleJSONRPC([
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -166,6 +190,10 @@ struct TestRunner {
         }
 
         runTest("GeminiAXDriver protobuf, mount matching & UI matchers") {
+            expect(GeminiAXDriver.isHelperMentionCandidate(desc: "gemini_helper, gemini_helper, 关联的应用"), "connector mention candidate matches")
+            expect(GeminiAXDriver.isHelperMentionCandidate(desc: "Gemini_Helper, x, Connected apps"), "connector mention match is case-insensitive")
+            expect(!GeminiAXDriver.isHelperMentionCandidate(desc: "gemini_helper_old, x, 关联的应用"), "different connector name is not matched")
+            expect(!GeminiAXDriver.isHelperMentionCandidate(desc: "[GH] gemini_helper"), "sidebar conversation title is not a mention candidate")
             let aliasBytes = Array("user_12345".utf8)
             let pb = Data([0x22, UInt8(aliasBytes.count)] + aliasBytes)
             expect(GeminiAXDriver.parseActiveUserAlias(from: pb) == "user_12345", "protobuf field 4 parsed")
@@ -406,6 +434,139 @@ struct TestRunner {
             let waitElapsed = Date().timeIntervalSince(waitStart)
             expect(genAfter > genBefore, "task change generation incremented")
             expect(waitElapsed < 1.0, "waitForTaskChange woke up promptly on broadcast, elapsed=\(waitElapsed)")
+        }
+
+        runTest("CommandRunner read-only whitelist and async job polling") {
+            expect(CommandRunner.isDestructive(executablePath: "/bin/rm", args: ["-rf", "x"]), "rm is destructive")
+            expect(CommandRunner.isDestructive(executablePath: "/bin/bash", args: ["-c", "rm -f /tmp/x"]), "rm inside bash -c is destructive")
+            expect(CommandRunner.isDestructive(executablePath: "/usr/bin/python3", args: ["-c", "import shutil; shutil.rmtree('x')"]), "rmtree inside python -c is destructive")
+            expect(CommandRunner.isDestructive(executablePath: "/usr/bin/find", args: [".", "-name", "*.tmp", "-delete"]), "find -delete is destructive")
+            expect(CommandRunner.isDestructive(executablePath: "/bin/dd", args: ["if=/dev/zero", "of=x"]), "dd is destructive")
+            expect(CommandRunner.isDestructive(executablePath: "/usr/bin/sudo", args: ["ls"]), "sudo is destructive")
+            expect(!CommandRunner.isDestructive(executablePath: "/usr/bin/git", args: ["reset", "--hard"]), "git reset --hard is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/usr/bin/git", args: ["clean", "-fd"]), "git clean is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/usr/bin/git", args: ["push", "--force", "origin", "main"]), "git push --force is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/usr/bin/git", args: ["stash", "drop"]), "git stash drop is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/opt/homebrew/bin/gh", args: ["api", "-X", "DELETE", "repos/a/b"]), "gh api DELETE is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/opt/homebrew/bin/gh", args: ["workflow", "run", "release.yml", "-f", "dry_run=false"]), "workflow run is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/usr/bin/git", args: ["status"]), "git status is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/usr/bin/python3", args: ["-c", "print(1)"]), "python -c print is auto")
+            expect(!CommandRunner.isDestructive(executablePath: "/opt/homebrew/bin/deno", args: ["run", "--allow-all", "/tmp/x.mjs"]), "deno run is auto (not destructive)")
+            expect(!CommandRunner.isDestructive(executablePath: "/bin/pwd", args: []), "pwd is auto")
+
+            let tmp = try makeTempDir("gh-async")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let rootDir = tmp.appendingPathComponent("proj", isDirectory: true)
+            let stateDir = tmp.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            let runner = try CommandRunner(roots: [rootDir.path], stateDir: stateDir, approvalTimeout: 30, inlineWait: 0.5)
+
+            // 非破坏性命令：不弹审批，直接返回结果
+            let quick = Self.toolPayload(runner.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": ["name": "host_run_command", "arguments": ["cwd": rootDir.path]],
+            ]))
+            expect((quick["status"] as? String) == "done", "non-destructive pwd finishes inside the inline wait, got \(quick)")
+            expect((quick["approval"] as? String) == "auto", "non-destructive pwd records approval=auto")
+
+            // 破坏性命令：不等人工批准，立即返回 pending；批准后用 host_command_result 取结果
+            let victim = rootDir.appendingPathComponent("victim.txt")
+            try "x".write(to: victim, atomically: true, encoding: .utf8)
+            let box = TestBox()
+            runner.onPendingChanged = { pending in
+                // 审批弹窗靠 isHighRisk 决定红框、高危标签和是否倒计时，破坏性命令必须为 true
+                if let pending { box.set(pending.isHighRisk && !pending.canAlwaysAllow ? pending.job_id : "not-high-risk") }
+            }
+            let started = Date()
+            let first = Self.toolPayload(runner.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": ["name": "host_run_command", "arguments": ["command": "/bin/rm", "args": ["-f", "victim.txt"], "cwd": rootDir.path]],
+            ]))
+            let elapsed = Date().timeIntervalSince(started)
+            expect((first["status"] as? String) == "pending", "destructive command returns pending, got \(first)")
+            expect(elapsed < 3, "pending response returns inside the inline wait, elapsed=\(elapsed)")
+            let jobID = first["job_id"] as? String ?? ""
+            expect(!jobID.isEmpty, "pending response carries job_id")
+            expect(FileManager.default.fileExists(atPath: victim.path), "file must not be removed before approval")
+
+            for _ in 0..<300 where box.get() == nil {
+                usleep(10_000)
+            }
+            expect(box.get() == jobID, "approval request uses the same job_id and is high-risk without always-allow, got \(box.get() ?? "nil")")
+            _ = runner.submitDecision(jobID: jobID, action: "allow_once")
+
+            let second = Self.toolPayload(runner.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": ["name": "host_command_result", "arguments": ["job_id": jobID, "wait_sec": 5]],
+            ]))
+            expect((second["status"] as? String) == "done", "host_command_result reports done after approval, got \(second)")
+            expect((second["exit_code"] as? Int32) == 0, "rm exits 0 after approval")
+            expect((second["approval"] as? String) == "once", "approval once is recorded")
+            expect(!FileManager.default.fileExists(atPath: victim.path), "file is removed after approval")
+
+            let unknownJob = Self.toolPayload(runner.handleJSONRPC([
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": ["name": "host_command_result", "arguments": ["job_id": "does-not-exist"]],
+            ]))
+            expect(unknownJob["error"] != nil, "unknown job_id returns an error")
+        }
+
+        runTest("P0 hardening: MAYBE_SENT, draft protection & atomic slot reservation") {
+            // 1. MAYBE_SENT 禁止自动重试新会话，且 code==14 仅首轮未疑似发送时重试
+            expect(
+                DockOrchestrator.shouldRetryDispatchWithNewConv(code: 14, maybeSent: false, attempt: 0),
+                "code 14 on attempt 0 without maybeSent should retry"
+            )
+            expect(
+                !DockOrchestrator.shouldRetryDispatchWithNewConv(code: 14, maybeSent: true, attempt: 0),
+                "maybeSent must never retry with a new conversation"
+            )
+            expect(
+                !DockOrchestrator.shouldRetryDispatchWithNewConv(code: 14, maybeSent: false, attempt: 1),
+                "attempt >= 1 must not retry again"
+            )
+            expect(
+                !DockOrchestrator.shouldRetryDispatchWithNewConv(code: 13, maybeSent: false, attempt: 0),
+                "non-14 error code should not trigger new-conv retry"
+            )
+
+            // 2. 草稿检测与自动重启保护
+            expect(!GeminiAXDriver.isNonEmptyDraft(""), "empty string is not a draft")
+            expect(!GeminiAXDriver.isNonEmptyDraft("   \n\t  "), "whitespace-only string is not a draft")
+            expect(GeminiAXDriver.isNonEmptyDraft("帮我查一下这个报错"), "non-empty text is detected as draft")
+
+            expect(
+                DockOrchestrator.shouldSkipAutoRestart(isFrontmost: true, unsentDraft: nil) != nil,
+                "frontmost Gemini must skip auto-restart"
+            )
+            expect(
+                DockOrchestrator.shouldSkipAutoRestart(isFrontmost: false, unsentDraft: "未发送的草稿") != nil,
+                "non-empty unsent draft must skip auto-restart"
+            )
+            expect(
+                DockOrchestrator.shouldSkipAutoRestart(isFrontmost: false, unsentDraft: "   \n ") == nil,
+                "whitespace-only draft in background allows auto-restart"
+            )
+            expect(
+                DockOrchestrator.shouldSkipAutoRestart(isFrontmost: false, unsentDraft: nil) == nil,
+                "background without draft allows auto-restart"
+            )
+
+            // 3. 原子槽位占用检查（并发 followup 互斥）
+            var store = ConvPoolStore()
+            let t0: TimeInterval = 1000
+            let r1 = DockOrchestrator.tryReserveSlot(in: &store, mountDir: "/proj", convID: "c1", taskID: "task-A", now: t0, duration: 60)
+            expect(r1.acquired && r1.holderTaskID == "task-A", "new convID is appended and reserved by task-A")
+
+            let r2 = DockOrchestrator.tryReserveSlot(in: &store, mountDir: "/proj", convID: "c1", taskID: "task-B", now: t0 + 10, duration: 60)
+            expect(!r2.acquired && r2.holderTaskID == "task-A", "concurrent task-B rejected while task-A lease is active")
+
+            let rSame = DockOrchestrator.tryReserveSlot(in: &store, mountDir: "/proj", convID: "c1", taskID: "task-A", now: t0 + 20, duration: 60)
+            expect(rSame.acquired && rSame.holderTaskID == "task-A", "same task-A can renew its own reservation")
+
+            let rExpired = DockOrchestrator.tryReserveSlot(in: &store, mountDir: "/proj", convID: "c1", taskID: "task-B", now: t0 + 100, duration: 60)
+            expect(rExpired.acquired && rExpired.holderTaskID == "task-B", "expired busy slot can be reclaimed by task-B")
+            expect(store.mounts["/proj"]?.first?.taskID == "task-B", "slot holder updated to task-B after reclaim")
         }
 
         print("\nSummary: \(passedTests) passed, \(failedTests) failed")

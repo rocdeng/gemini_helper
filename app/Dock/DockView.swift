@@ -17,6 +17,7 @@ final class ClaudeDockController: ObservableObject {
                 if !isPreparingPool {
                     clearBanner()
                 }
+                recomputeFilteredTasks()
                 syncSelectedTaskWithFilter()
             }
         }
@@ -38,15 +39,32 @@ final class ClaudeDockController: ObservableObject {
     private var mcpService: DockMCPService?
     private var timer: Timer?
     private var bannerDismissWorkItem: DispatchWorkItem?
+    private var promptWatchTimer: Timer?
+    private var isWatchingPrompts = false
+    private var lastPromptCheck = Date()
+    private var briefCache: [String: (signature: String, text: String)] = [:]
+    private var resultCache: [String: (signature: String, text: String)] = [:]
+
+    private func fileSig(_ path: String) -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return "missing" }
+        let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(size)-\(mtime)"
+    }
 
     var isAllTasksSelected: Bool {
         selectedFolder == Self.allTasksFilter
     }
 
-    var filteredTasks: [DockTaskRecord] {
-        guard !isAllTasksSelected else { return tasks }
+    @Published private(set) var filteredTasks: [DockTaskRecord] = []
+
+    private func recomputeFilteredTasks() {
+        if isAllTasksSelected {
+            filteredTasks = tasks
+            return
+        }
         let selectedCanon = GeminiAXDriver.canonicalPath(selectedFolder)
-        return tasks.filter { task in
+        filteredTasks = tasks.filter { task in
             if !task.mountDir.isEmpty && GeminiAXDriver.canonicalPath(task.mountDir) == selectedCanon {
                 return true
             }
@@ -79,39 +97,110 @@ final class ClaudeDockController: ObservableObject {
     init() {
         self.orchestrator = DockOrchestrator()
         self.tasks = orchestrator.listTasks()
-        self.selectedTaskID = tasks.first?.taskID
+        recomputeFilteredTasks()
+        self.selectedTaskID = filteredTasks.first?.taskID
         self.orchestrator.onTasksChanged = { [weak self] updated in
             Task { @MainActor in
                 guard let self else { return }
                 self.tasks = updated
+                self.recomputeFilteredTasks()
                 self.syncSelectedTaskWithFilter()
-                self.poolSlots = self.orchestrator.allPoolSlotCounts()
+                let newCounts = self.orchestrator.allPoolSlotCounts()
+                if self.poolSlots != newCounts {
+                    self.poolSlots = newCounts
+                }
+                self.syncPromptWatcher()
             }
         }
-        refreshEnvironment()
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refreshEnvironment() }
+        syncPromptWatcher()
+    }
+
+    func setEnvironmentRefreshActive(_ active: Bool) {
+        if active {
+            refreshEnvironment()
+            guard timer == nil else { return }
+            timer = Timer.scheduledTimer(withTimeInterval: 10.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.refreshEnvironment() }
+            }
+        } else {
+            timer?.invalidate()
+            timer = nil
+        }
+    }
+
+    private func syncPromptWatcher() {
+        if activeTaskCount > 0 {
+            guard promptWatchTimer == nil else { return }
+            lastPromptCheck = .distantPast
+            promptWatchTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.watchPrompts() }
+            }
+        } else {
+            promptWatchTimer?.invalidate()
+            promptWatchTimer = nil
+        }
+    }
+
+    private var isScreenLocked: Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (session["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
+    private func watchPrompts() {
+        guard activeTaskCount > 0 else {
+            syncPromptWatcher()
+            return
+        }
+        let geminiRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: GeminiAXDriver.geminiBundleID).isEmpty
+        guard geminiRunning, AXIsProcessTrusted(), !isWatchingPrompts, !isScreenLocked else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastPromptCheck) >= 5.0 else { return }
+        lastPromptCheck = now
+        isWatchingPrompts = true
+        let orchestrator = self.orchestrator
+        DispatchQueue.global(qos: .utility).async {
+            let allowed = orchestrator.allowPendingPromptsFromWatcher()
+            Task { @MainActor in
+                self.isWatchingPrompts = false
+                if let allowed {
+                    PrivateStorage.logMCP(
+                        component: "dock",
+                        message: "[操作] 任务监控自动允许 \(allowed)",
+                        stateDir: PrivateStorage.defaultStateDir
+                    )
+                }
+            }
         }
     }
 
     func refreshEnvironment(reconcilePool: Bool = false) {
-        if reconcilePool {
-            let orch = orchestrator
-            DispatchQueue.global(qos: .userInitiated).async {
+        let orch = orchestrator
+        DispatchQueue.global(qos: .utility).async {
+            if reconcilePool {
                 _ = orch.reconcilePoolWithSidebar(openSidebar: true)
-                Task { @MainActor in
-                    self.poolSlots = orch.allPoolSlotCounts()
+            }
+            let check = orch.driver.check()
+            let counts = orch.allPoolSlotCounts()
+            Task { @MainActor in
+                if self.isAccessibilityTrusted != check.trusted {
+                    self.isAccessibilityTrusted = check.trusted
+                }
+                if self.isGeminiInstalled != check.geminiInstalled {
+                    self.isGeminiInstalled = check.geminiInstalled
+                }
+                if self.isGeminiRunning != check.geminiRunning {
+                    self.isGeminiRunning = check.geminiRunning
+                }
+                if self.connectedFolders != check.connectedFolders {
+                    self.connectedFolders = check.connectedFolders
+                }
+                if self.poolSlots != counts {
+                    self.poolSlots = counts
+                }
+                if !self.selectedFolder.isEmpty && !check.connectedFolders.contains(self.selectedFolder) {
+                    self.selectedFolder = Self.allTasksFilter
                 }
             }
-        }
-        let check = orchestrator.driver.check()
-        isAccessibilityTrusted = check.trusted
-        isGeminiInstalled = check.geminiInstalled
-        isGeminiRunning = check.geminiRunning
-        connectedFolders = check.connectedFolders
-        poolSlots = orchestrator.allPoolSlotCounts()
-        if !selectedFolder.isEmpty && !connectedFolders.contains(selectedFolder) {
-            selectedFolder = Self.allTasksFilter
         }
     }
 
@@ -277,8 +366,14 @@ final class ClaudeDockController: ObservableObject {
     }
 
     func readResultText(for task: DockTaskRecord) -> String {
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: task.resultPath)),
+        let sig = fileSig(task.resultPath)
+        if let cached = resultCache[task.taskID], cached.signature == sig, sig != "missing" {
+            return cached.text
+        }
+        if sig != "missing",
+           let data = try? Data(contentsOf: URL(fileURLWithPath: task.resultPath)),
            let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            resultCache[task.taskID] = (sig, text)
             return text
         }
         if let preview = task.resultPreview, !preview.isEmpty {
@@ -288,8 +383,14 @@ final class ClaudeDockController: ObservableObject {
     }
 
     func readBriefText(for task: DockTaskRecord) -> String {
-        if let data = try? Data(contentsOf: URL(fileURLWithPath: task.briefPath)),
+        let sig = fileSig(task.briefPath)
+        if let cached = briefCache[task.taskID], cached.signature == sig, sig != "missing" {
+            return cached.text
+        }
+        if sig != "missing",
+           let data = try? Data(contentsOf: URL(fileURLWithPath: task.briefPath)),
            let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            briefCache[task.taskID] = (sig, text)
             return text
         }
         return "（任务书文件不存在）"

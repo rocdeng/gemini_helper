@@ -301,6 +301,7 @@ final class LocalHTTPServer: @unchecked Sendable {
 
     private func readChunkedBody(clientFD: Int32, initial: Data) -> Data? {
         var raw = initial
+        var pos = raw.startIndex
         var decoded = Data()
         var buf = [UInt8](repeating: 0, count: 8192)
         let crlf = Data("\r\n".utf8)
@@ -319,13 +320,13 @@ final class LocalHTTPServer: @unchecked Sendable {
         }
 
         while true {
-            while raw.range(of: crlf) == nil {
-                if raw.count > 16_384 { writeResponse(.empty(statusCode: 400), to: clientFD); return nil }
+            while raw.range(of: crlf, options: [], in: pos..<raw.endIndex) == nil {
+                if raw.endIndex - pos > 16_384 { writeResponse(.empty(statusCode: 400), to: clientFD); return nil }
                 if !readMore() { return nil }
             }
-            guard let lineEnd = raw.range(of: crlf) else { return nil }
-            let sizeLineData = raw.subdata(in: raw.startIndex..<lineEnd.lowerBound)
-            raw.removeSubrange(raw.startIndex..<lineEnd.upperBound)
+            guard let lineRange = raw.range(of: crlf, options: [], in: pos..<raw.endIndex) else { return nil }
+            let sizeLineData = raw.subdata(in: pos..<lineRange.lowerBound)
+            pos = lineRange.upperBound
             guard let sizeLine = String(data: sizeLineData, encoding: .utf8) else {
                 writeResponse(.empty(statusCode: 400), to: clientFD)
                 return nil
@@ -335,18 +336,20 @@ final class LocalHTTPServer: @unchecked Sendable {
                 writeResponse(.empty(statusCode: 400), to: clientFD)
                 return nil
             }
-            if chunkSize == 0 {
-                return decoded
-            }
+            if chunkSize == 0 { return decoded }
             if decoded.count + chunkSize > maxBodyBytes {
                 writeResponse(.empty(statusCode: 413), to: clientFD)
                 return nil
             }
-            while raw.count < chunkSize + 2 {
+            while raw.endIndex - pos < chunkSize + 2 {
                 if !readMore() { return nil }
             }
-            decoded.append(raw.subdata(in: raw.startIndex..<raw.index(raw.startIndex, offsetBy: chunkSize)))
-            raw.removeSubrange(raw.startIndex..<raw.index(raw.startIndex, offsetBy: chunkSize + 2))
+            decoded.append(raw.subdata(in: pos..<(pos + chunkSize)))
+            pos += chunkSize + 2
+            if pos > 65_536 {
+                raw = Data(raw.dropFirst(pos))
+                pos = raw.startIndex
+            }
         }
     }
 
