@@ -35,4 +35,13 @@ security authorizationdb write system.login.screensaver < "$TMP_DIR/screensaver-
 security authorizationdb remove "$RIGHT" 2>/dev/null || true
 rm -rf "$PLUGIN_DST"
 
+BACKUP_DIR="/Library/Application Support/GeminiHelper"
+CERT_BACKUP="$BACKUP_DIR/signing-cert.pem"
+if [[ -f "$CERT_BACKUP" ]]; then
+  security remove-trusted-cert -d "$CERT_BACKUP" >/dev/null 2>&1 || true
+  security delete-certificate -c "Gemini Helper Local Code Signing" /Library/Keychains/System.keychain >/dev/null 2>&1 || true
+  /bin/rm -f "$CERT_BACKUP"
+  echo "已移除 Gemini Helper 本地签名证书的系统信任。"
+fi
+
 echo "已卸载锁屏派活授权插件与规则。"

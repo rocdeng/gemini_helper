@@ -8,16 +8,16 @@
 
 #include <Security/AuthorizationPlugin.h>
 #include <Security/SecCode.h>
-#include <Security/SecRequirement.h>
 #include <Security/SecCertificate.h>
-#include <CommonCrypto/CommonDigest.h>
-#include <Security/SecStaticCode.h>
 #include <Security/CMSDecoder.h>
-#include <mach/message.h>
+#include <Security/SecPolicy.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <libproc.h>
 #include <sys/stat.h>
-#include <pthread.h>
-#include <dispatch/dispatch.h>
+#include <mach/message.h>
+#include <mach-o/loader.h>
+#include <limits.h>
+#include <stdint.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -27,7 +27,6 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <ctype.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <time.h>
@@ -67,6 +66,10 @@ typedef struct {
 
 static const AuthorizationCallbacks *gCallbacks = NULL;
 
+static uint32_t readBE32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
 static int digestMatchesHex(const unsigned char *digest, size_t digestLen, const char *hex) {
     if (strlen(hex) != digestLen * 2) return 0;
     static const char table[] = "0123456789abcdef";
@@ -80,94 +83,6 @@ static int digestMatchesHex(const unsigned char *digest, size_t digestLen, const
     return 1;
 }
 
-typedef struct {
-    SecCodeRef code;
-    dispatch_semaphore_t sem;
-    int result;
-    OSStatus status;
-} RequirementCheckContext;
-
-static double monotonicMs(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
-}
-
-static void *requirementCheckThread(void *arg) {
-    RequirementCheckContext *ctx = (RequirementCheckContext *)arg;
-    char reqBuf[256];
-    snprintf(reqBuf, sizeof(reqBuf),
-             "identifier \"com.geminihelper.local\" and certificate root = H\"%s\"",
-             HELPER_ROOT_SHA1);
-    CFStringRef reqStr = CFStringCreateWithCString(kCFAllocatorDefault, reqBuf, kCFStringEncodingUTF8);
-    SecRequirementRef req = NULL;
-    OSStatus st = errSecParam;
-    if (reqStr) {
-        st = SecRequirementCreateWithString(reqStr, kSecCSDefaultFlags, &req);
-        CFRelease(reqStr);
-    }
-    if (st == errSecSuccess && req) {
-        st = SecCodeCheckValidity(ctx->code, kSecCSNoNetworkAccess, req);
-        CFRelease(req);
-    }
-    ctx->status = st;
-    ctx->result = (st == errSecSuccess);
-    dispatch_semaphore_signal(ctx->sem);
-    return NULL;
-}
-
-/// 在 SecurityAgent 上下文里 SecCodeCopySigningInformation 可能拿不到证书数组，
-/// 回退到按 designated requirement（标识 + 根证书哈希）校验。放到独立线程并限时等待，
-/// 避免在受限上下文里被安全框架卡住整个解锁流程。
-static int verifyByRequirementWithTimeout(SecCodeRef code, double timeoutSec) {
-    RequirementCheckContext ctx;
-    ctx.code = code;
-    ctx.sem = dispatch_semaphore_create(0);
-    ctx.result = 0;
-    ctx.status = -1;
-    if (!ctx.sem) return 0;
-    CFRetain(code);
-    pthread_t th;
-    if (pthread_create(&th, NULL, requirementCheckThread, &ctx) != 0) {
-        CFRelease(code);
-        return 0;
-    }
-    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutSec * NSEC_PER_SEC));
-    long waitRes = dispatch_semaphore_wait(ctx.sem, deadline);
-    int ok = (waitRes == 0) ? ctx.result : 0;
-    debugLog("requirement check waitRes=%ld st=%d ok=%d", waitRes, (int)ctx.status, ok);
-    if (waitRes == 0) {
-        pthread_join(th, NULL);
-        CFRelease(code);
-    }
-    return ok;
-}
-
-/// 最后的兜底：校验对端进程的可执行文件路径固定为 root 安装的 Helper 主程序。
-/// 仅在代码标识已匹配的前提下调用。
-static int peerPathIsInstalledHelper(int fd) {
-    pid_t pid = 0;
-    socklen_t len = sizeof(pid);
-    errno = 0;
-    if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &len) != 0 || len != sizeof(pid)) {
-        debugLog("LOCAL_PEERPID failed errno=%d", errno);
-        return 0;
-    }
-    char path[PROC_PIDPATHINFO_MAXSIZE];
-    memset(path, 0, sizeof(path));
-    int r = proc_pidpath(pid, path, sizeof(path));
-    if (r <= 0) {
-        debugLog("proc_pidpath failed pid=%d errno=%d", (int)pid, errno);
-        return 0;
-    }
-    struct stat sb;
-    memset(&sb, 0, sizeof(sb));
-    int st = stat(path, &sb);
-    int match = (strcmp(path, "/Applications/Gemini Helper.app/Contents/MacOS/GeminiHelper") == 0);
-    debugLog("peer pid=%d path=%s stat=%d uid=%u match=%d", (int)pid, path, st, (unsigned)sb.st_uid, match);
-    return match && st == 0 && sb.st_uid == 0;
-}
-
 static int certMatchesHelper(SecCertificateRef cert) {
     if (cert == NULL) return 0;
     CFDataRef der = SecCertificateCopyData(cert);
@@ -178,53 +93,193 @@ static int certMatchesHelper(SecCertificateRef cert) {
     return digestMatchesHex(digest, sizeof(digest), HELPER_ROOT_SHA1);
 }
 
-/// SecurityAgent 上下文里 SecCodeCopySigningInformation 可能不返回证书数组，
-/// 直接从签名信息中的 CMS 数据解析出签名证书并校验证书哈希。
-static int verifyFromCMSSignature(CFDataRef cms) {
-    if (cms == NULL || CFGetTypeID(cms) != CFDataGetTypeID()) {
-        debugLog("cms missing or bad type");
-        return 0;
+static uint8_t *readWholeFile(const char *path, size_t *outLen) {
+    *outLen = 0;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        debugLog("open binary failed errno=%d path=%s", errno, path);
+        return NULL;
     }
+    struct stat sb;
+    memset(&sb, 0, sizeof(sb));
+    if (fstat(fd, &sb) != 0 || sb.st_size <= 0 || sb.st_size > (off_t)(256 * 1024 * 1024)) {
+        debugLog("fstat binary failed errno=%d size=%lld", errno, (long long)sb.st_size);
+        close(fd);
+        return NULL;
+    }
+    size_t len = (size_t)sb.st_size;
+    uint8_t *buf = (uint8_t *)malloc(len);
+    if (!buf) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            debugLog("read binary failed errno=%d got=%zu", errno, got);
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    *outLen = len;
+    return buf;
+}
+
+/// 判断 CodeDirectory 块的哈希是否与运行中对端（audit token 对应的代码对象）的 CDHash 一致。
+static int hashMatchesCdHashes(const uint8_t *cd, size_t cdLen, CFTypeRef cdFull, CFTypeRef cdShort) {
+    unsigned char sha1[CC_SHA1_DIGEST_LENGTH];
+    unsigned char sha256[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA1(cd, (CC_LONG)cdLen, sha1);
+    CC_SHA256(cd, (CC_LONG)cdLen, sha256);
+    int matched = 0;
+    if (cdFull && CFGetTypeID(cdFull) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef dict = (CFDictionaryRef)cdFull;
+        CFIndex n = CFDictionaryGetCount(dict);
+        if (n > 0 && n <= 8) {
+            const void *keys[8];
+            const void *vals[8];
+            CFDictionaryGetKeysAndValues(dict, keys, vals);
+            for (CFIndex i = 0; i < n; i++) {
+                CFTypeRef v = vals[i];
+                if (!v || CFGetTypeID(v) != CFDataGetTypeID()) continue;
+                CFDataRef d = (CFDataRef)v;
+                CFIndex len = CFDataGetLength(d);
+                const uint8_t *p = CFDataGetBytePtr(d);
+                if (len == 32 && memcmp(p, sha256, 32) == 0) matched = 1;
+                if (len == 20 && memcmp(p, sha1, 20) == 0) matched = 1;
+                if (len == 20 && memcmp(p, sha256, 20) == 0) matched = 1;
+            }
+        }
+    }
+    if (!matched && cdShort && CFGetTypeID(cdShort) == CFArrayGetTypeID()) {
+        CFArrayRef arr = (CFArrayRef)cdShort;
+        CFIndex count = CFArrayGetCount(arr);
+        for (CFIndex i = 0; i < count && i < 8 && !matched; i++) {
+            CFTypeRef v = CFArrayGetValueAtIndex(arr, i);
+            if (!v || CFGetTypeID(v) != CFDataGetTypeID()) continue;
+            CFDataRef d = (CFDataRef)v;
+            CFIndex len = CFDataGetLength(d);
+            const uint8_t *p = CFDataGetBytePtr(d);
+            if (len == 20 && (memcmp(p, sha1, 20) == 0 || memcmp(p, sha256, 20) == 0)) matched = 1;
+            if (len == 32 && memcmp(p, sha256, 32) == 0) matched = 1;
+        }
+    }
+    return matched;
+}
+
+/// 用 CMS 签名验证 CodeDirectory（detached content），并确认签名证书是本机固定的 Helper 证书。
+static int verifyCMSOverCodeDirectory(CFDataRef cms, CFDataRef cdBlob) {
+    if (!cms || !cdBlob) return 0;
     CMSDecoderRef dec = NULL;
-    CFIndex cmsLen = CFDataGetLength(cms);
     OSStatus st = CMSDecoderCreate(&dec);
-    if (st != errSecSuccess || dec == NULL) {
+    if (st != errSecSuccess || !dec) {
         debugLog("CMSDecoderCreate st=%d", (int)st);
         return 0;
     }
-    st = CMSDecoderUpdateMessage(dec, CFDataGetBytePtr(cms), (size_t)cmsLen);
-    OSStatus st2 = (st == errSecSuccess) ? CMSDecoderFinalizeMessage(dec) : st;
-    if (st2 != errSecSuccess) {
-        debugLog("CMS decode st=%d/%d len=%ld", (int)st, (int)st2, (long)cmsLen);
+    st = CMSDecoderSetDetachedContent(dec, cdBlob);
+    if (st == errSecSuccess) {
+        st = CMSDecoderUpdateMessage(dec, CFDataGetBytePtr(cms), (size_t)CFDataGetLength(cms));
+    }
+    if (st == errSecSuccess) {
+        st = CMSDecoderFinalizeMessage(dec);
+    }
+    if (st != errSecSuccess) {
+        debugLog("CMS decode failed st=%d", (int)st);
         CFRelease(dec);
         return 0;
     }
-    int ok = 0;
-    SecCertificateRef signer = NULL;
-    OSStatus sst = CMSDecoderCopySignerCert(dec, 0, &signer);
-    if (sst == errSecSuccess && signer != NULL) {
-        ok = certMatchesHelper(signer);
-        debugLog("CMS signer cert match=%d", ok);
-        CFRelease(signer);
-    } else {
-        debugLog("CMSDecoderCopySignerCert st=%d", (int)sst);
-    }
-    if (!ok) {
-        CFArrayRef certs = NULL;
-        OSStatus cst = CMSDecoderCopyAllCerts(dec, &certs);
-        if (cst == errSecSuccess && certs != NULL) {
-            CFIndex count = CFArrayGetCount(certs);
-            debugLog("CMS all certs count=%ld", (long)count);
-            for (CFIndex i = 0; i < count && !ok; i++) {
-                SecCertificateRef cert = (SecCertificateRef)CFArrayGetValueAtIndex(certs, i);
-                if (certMatchesHelper(cert)) ok = 1;
-            }
-            CFRelease(certs);
+    SecPolicyRef policy = SecPolicyCreateBasicX509();
+    CMSSignerStatus status = kCMSSignerUnsigned;
+    SecTrustRef trust = NULL;
+    OSStatus certVerify = 0;
+    st = CMSDecoderCopySignerStatus(dec, 0, policy, false, &status, &trust, &certVerify);
+    if (trust) CFRelease(trust);
+    if (policy) CFRelease(policy);
+    debugLog("CMS signer status st=%d status=%d", (int)st, (int)status);
+    int ok = (st == errSecSuccess && status == kCMSSignerValid);
+    if (ok) {
+        SecCertificateRef cert = NULL;
+        if (CMSDecoderCopySignerCert(dec, 0, &cert) == errSecSuccess && cert) {
+            ok = certMatchesHelper(cert);
+            debugLog("CMS signer cert match=%d", ok);
+            CFRelease(cert);
         } else {
-            debugLog("CMSDecoderCopyAllCerts st=%d", (int)cst);
+            ok = 0;
+            debugLog("CMS signer cert missing");
         }
     }
     CFRelease(dec);
+    return ok;
+}
+
+/// 从磁盘上的 Mach-O 中提取 CodeDirectory 块，匹配运行中对端的 CDHash，
+/// 然后用 CMS 对 detached CodeDirectory 验签。
+static int verifyBinarySignature(const char *path, CFDataRef cms, CFTypeRef cdFull, CFTypeRef cdShort) {
+    size_t len = 0;
+    uint8_t *buf = readWholeFile(path, &len);
+    if (!buf) return 0;
+    int ok = 0;
+    int foundCD = 0;
+    if (len < sizeof(struct mach_header_64)) {
+        debugLog("binary too small len=%zu", len);
+        free(buf);
+        return 0;
+    }
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)buf;
+    if (mh->magic != MH_MAGIC_64) {
+        debugLog("unsupported mach magic=%x", mh->magic);
+        free(buf);
+        return 0;
+    }
+    size_t off = sizeof(struct mach_header_64);
+    uint32_t dataoff = 0;
+    uint32_t datasize = 0;
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (off + sizeof(struct load_command) > len) break;
+        const struct load_command *lc = (const struct load_command *)(buf + off);
+        if (lc->cmdsize < sizeof(struct load_command) || off + lc->cmdsize > len) break;
+        if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct linkedit_data_command)) {
+            const struct linkedit_data_command *ld = (const struct linkedit_data_command *)(buf + off);
+            dataoff = ld->dataoff;
+            datasize = ld->datasize;
+        }
+        off += lc->cmdsize;
+    }
+    if (dataoff == 0 || datasize < 12 || (size_t)dataoff + (size_t)datasize > len) {
+        debugLog("LC_CODE_SIGNATURE invalid off=%u size=%u", dataoff, datasize);
+        free(buf);
+        return 0;
+    }
+    const uint8_t *sb = buf + dataoff;
+    if (readBE32(sb) != 0xfade0cc0) {
+        debugLog("superblob magic mismatch %x", readBE32(sb));
+        free(buf);
+        return 0;
+    }
+    uint32_t count = readBE32(sb + 8);
+    for (uint32_t i = 0; i < count; i++) {
+        size_t idx = 12 + (size_t)i * 8;
+        if (idx + 8 > datasize) break;
+        uint32_t slotType = readBE32(sb + idx);
+        uint32_t blobOff = readBE32(sb + idx + 4);
+        if (slotType > 4) continue;
+        if ((size_t)blobOff + 8 > datasize) continue;
+        const uint8_t *blob = sb + blobOff;
+        if (readBE32(blob) != 0xfade0c02) continue;
+        uint32_t blobLen = readBE32(blob + 4);
+        if (blobLen < 8 || (size_t)blobOff + (size_t)blobLen > datasize) continue;
+        foundCD = 1;
+        if (!hashMatchesCdHashes(blob, blobLen, cdFull, cdShort)) continue;
+        CFDataRef cdData = CFDataCreate(kCFAllocatorDefault, blob, (CFIndex)blobLen);
+        if (!cdData) continue;
+        int v = verifyCMSOverCodeDirectory(cms, cdData);
+        CFRelease(cdData);
+        if (v) { ok = 1; break; }
+    }
+    debugLog("code directory found=%d verified=%d", foundCD, ok);
+    free(buf);
     return ok;
 }
 
@@ -261,83 +316,53 @@ static int peerIsTrustedHelper(int fd) {
         return 0;
     }
 
-    // 使用 SecCodeCopySigningInformation 做轻量校验（在 SecurityAgent 上下文中
-    // SecCodeCheckValidity 可能会阻塞等待信任评估，导致插件机制卡住）。
     CFDictionaryRef info = NULL;
     st = SecCodeCopySigningInformation((SecStaticCodeRef)code, kSecCSSigningInformation, &info);
+    CFRelease(code);
     if (st != errSecSuccess || info == NULL) {
         debugLog("SecCodeCopySigningInformation st=%d", (int)st);
-        info = NULL;
+        return 0;
     }
 
     int idOK = 0;
-    int certOK = 0;
-    int cmsOK = 0;
-    int certCount = -1;
-    if (info != NULL) {
-        CFIndex infoCount = CFDictionaryGetCount(info);
-        const void *infoKeys[16];
-        const void *infoVals[16];
-        CFIndex take = infoCount > 16 ? 16 : infoCount;
-        CFDictionaryGetKeysAndValues(info, infoKeys, infoVals);
-        char keyList[200];
-        keyList[0] = '\0';
-        for (CFIndex i = 0; i < take; i++) {
-            char keyName[48];
-            if (infoKeys[i] && CFGetTypeID(infoKeys[i]) == CFStringGetTypeID()
-                && CFStringGetCString((CFStringRef)infoKeys[i], keyName, sizeof(keyName), kCFStringEncodingUTF8)) {
-                size_t cur = strlen(keyList);
-                snprintf(keyList + cur, sizeof(keyList) - cur, "%s%s", cur ? "," : "", keyName);
-            }
-        }
-        debugLog("signing info keys(count=%ld)=%s", (long)infoCount, keyList);
+    CFTypeRef idValue = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
+    if (idValue != NULL && CFGetTypeID(idValue) == CFStringGetTypeID()) {
+        idOK = CFEqual((CFStringRef)idValue, CFSTR("com.geminihelper.local"));
+    }
+    CFDataRef cms = NULL;
+    CFTypeRef cmsValue = CFDictionaryGetValue(info, kSecCodeInfoCMS);
+    if (cmsValue != NULL && CFGetTypeID(cmsValue) == CFDataGetTypeID()) {
+        cms = (CFDataRef)cmsValue;
+    }
+    CFTypeRef cdFull = CFDictionaryGetValue(info, CFSTR("cdhashes-full"));
+    CFTypeRef cdShort = CFDictionaryGetValue(info, CFSTR("cdhashes"));
 
-        CFTypeRef idValue = CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
-        if (idValue != NULL && CFGetTypeID(idValue) == CFStringGetTypeID()) {
-            idOK = CFEqual((CFStringRef)idValue, CFSTR("com.geminihelper.local"));
+    char path[PATH_MAX];
+    memset(path, 0, sizeof(path));
+    CFTypeRef mainExec = CFDictionaryGetValue(info, CFSTR("main-executable"));
+    if (mainExec != NULL && CFGetTypeID(mainExec) == CFURLGetTypeID()) {
+        CFStringRef pathStr = CFURLCopyFileSystemPath((CFURLRef)mainExec, kCFURLPOSIXPathStyle);
+        if (pathStr != NULL) {
+            CFStringGetFileSystemRepresentation(pathStr, path, (CFIndex)sizeof(path));
+            CFRelease(pathStr);
         }
+    }
+    if (path[0] == '\0') {
+        pid_t pid = 0;
+        socklen_t pidLen = sizeof(pid);
+        if (getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &pid, &pidLen) == 0 && pid > 0) {
+            if (proc_pidpath(pid, path, sizeof(path)) <= 0) path[0] = '\0';
+        }
+    }
+    debugLog("peer idOK=%d cms=%p cdFull=%p cdShort=%p path=%s",
+             idOK, (void *)cms, (void *)cdFull, (void *)cdShort, path[0] ? path : "(none)");
 
-        CFTypeRef certsValue = CFDictionaryGetValue(info, kSecCodeInfoCertificates);
-        if (certsValue != NULL && CFGetTypeID(certsValue) == CFArrayGetTypeID()) {
-            CFArrayRef certs = (CFArrayRef)certsValue;
-            CFIndex count = CFArrayGetCount(certs);
-            certCount = (int)count;
-            for (CFIndex i = 0; i < count; i++) {
-                SecCertificateRef cert = (SecCertificateRef)CFArrayGetValueAtIndex(certs, i);
-                if (cert == NULL) continue;
-                CFDataRef der = SecCertificateCopyData(cert);
-                if (der == NULL) continue;
-                unsigned char digest[CC_SHA1_DIGEST_LENGTH];
-                CC_SHA1(CFDataGetBytePtr(der), (CC_LONG)CFDataGetLength(der), digest);
-                CFRelease(der);
-                if (digestMatchesHex(digest, sizeof(digest), HELPER_ROOT_SHA1)) {
-                    certOK = 1;
-                    break;
-                }
-            }
-        }
-        if (!certOK) {
-            CFTypeRef cmsValue = CFDictionaryGetValue(info, CFSTR("cms"));
-            if (cmsValue != NULL && CFGetTypeID(cmsValue) == CFDataGetTypeID()) {
-                cmsOK = verifyFromCMSSignature((CFDataRef)cmsValue);
-            } else {
-                debugLog("cms key not found in signing info");
-            }
-        }
-        CFRelease(info);
+    int ok = 0;
+    if (idOK && cms != NULL && path[0] != '\0' && (cdFull != NULL || cdShort != NULL)) {
+        ok = verifyBinarySignature(path, cms, cdFull, cdShort);
     }
-    debugLog("peer check idOK=%d certOK=%d certCount=%d cmsOK=%d", idOK, certOK, certCount, cmsOK);
-    int ok = idOK && (certOK || cmsOK);
-    if (!ok) {
-        double t0 = monotonicMs();
-        ok = verifyByRequirementWithTimeout(code, 2.5);
-        debugLog("requirement fallback ok=%d elapsedMs=%.1f", ok, monotonicMs() - t0);
-    }
-    CFRelease(code);
-    if (!ok && idOK) {
-        ok = peerPathIsInstalledHelper(fd);
-        debugLog("path fallback ok=%d", ok);
-    }
+    debugLog("peer signature check ok=%d", ok);
+    CFRelease(info);
     return ok;
 }
 

@@ -64,6 +64,15 @@ if [[ ! -f "$BACKUP_RULE" ]]; then
   echo "已备份原解锁规则到：$BACKUP_RULE"
 fi
 
+# 清理旧版本曾加入系统钥匙串的本地签名证书信任（v8 起改为插件内自行验证 CMS 签名，不再需要系统信任根）
+CERT_BACKUP="$BACKUP_DIR/signing-cert.pem"
+if [[ -f "$CERT_BACKUP" ]]; then
+  security remove-trusted-cert -d "$CERT_BACKUP" >/dev/null 2>&1 || true
+  security delete-certificate -c "Gemini Helper Local Code Signing" /Library/Keychains/System.keychain >/dev/null 2>&1 || true
+  /bin/rm -f "$CERT_BACKUP"
+  echo "已清理旧的本地签名证书系统信任。"
+fi
+
 rm -rf "$PLUGIN_DST"
 ditto "$PLUGIN_SRC" "$PLUGIN_DST"
 chown -R root:wheel "$PLUGIN_DST"
