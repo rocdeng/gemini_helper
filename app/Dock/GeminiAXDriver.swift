@@ -312,6 +312,31 @@ final class GeminiAXDriver: @unchecked Sendable {
         #"^(?:Do you want to run|Run)\s+[“"]([^”"\r\n]+)[”"]\s*[?？]$"#,
     ].compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
 
+    static let shareInfoToolMarker = "share_info"
+
+    /// 新版「允许 Gemini 共享信息来完成任务」确认卡标题（中英文）。
+    static func isShareInfoConfirmationTitle(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !t.isEmpty else { return false }
+        return t.contains("共享信息来完成任务") || t.contains("share info to complete your task")
+    }
+
+    /// 从新版确认卡正文提取工具名（如 "工具：Host run command" → "Host run command"）。
+    static func extractShareInfoToolName(from texts: [String]) -> String? {
+        let markers = ["工具：", "工具:", "Tool:", "Tool："]
+        for raw in texts {
+            for line in raw.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                for marker in markers {
+                    guard let range = trimmed.range(of: marker) else { continue }
+                    let value = trimmed[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !value.isEmpty { return value }
+                }
+            }
+        }
+        return nil
+    }
+
     static func toolConfirmationName(_ text: String) -> String? {
         let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
         for regex in toolConfirmationRegexes {
@@ -319,6 +344,7 @@ final class GeminiAXDriver: @unchecked Sendable {
                   let range = Range(match.range(at: 1), in: title) else { continue }
             return String(title[range])
         }
+        if isShareInfoConfirmationTitle(title) { return shareInfoToolMarker }
         return nil
     }
 
@@ -367,6 +393,29 @@ final class GeminiAXDriver: @unchecked Sendable {
             || t.contains("access the internet") || t.contains("下载或共享数据")
     }
 
+    /// 新版「在带网络访问的远程计算机上运行任务」确认卡标题。
+    static func isRemoteNetworkAccessPrompt(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !t.isEmpty else { return false }
+        if t.contains("remote computer with network access") { return true }
+        if (t.contains("远程计算机") || t.contains("远程电脑")) && (t.contains("网络") || t.contains("联网")) { return true }
+        return false
+    }
+
+    /// 该确认卡上的「在此对话中允许 / Allow in this chat」按钮（区别于「允许一次」「不允许」）。
+    static func isAllowInChatButton(title: String, desc: String, id: String = "") -> Bool {
+        for text in [title, desc] {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = trimmed.lowercased()
+            if trimmed.hasPrefix("在此对话中允许") || trimmed.hasPrefix("在此对话中运行") { return true }
+            if lower.contains("allow in this chat") || lower.contains("allow in this conversation")
+                || lower.contains("allow for this chat") || lower.contains("allow for this conversation") {
+                return true
+            }
+        }
+        return false
+    }
+
     /// 网络访问确认卡上的允许按钮（与工具确认按钮保持一致的精确前缀匹配，避免误点）。
     static func isNetworkAllowButton(title: String, desc: String) -> Bool {
         isAllowConfirmationButton(id: "", title: title, desc: desc)
@@ -380,7 +429,7 @@ final class GeminiAXDriver: @unchecked Sendable {
                 if trimmed == prefix { return true }
                 if trimmed.hasPrefix(prefix) {
                     let rest = trimmed.dropFirst(prefix.count)
-                    if rest.hasPrefix("，") || rest.hasPrefix(",") { return true }
+                    if rest.hasPrefix("，") || rest.hasPrefix(",") || rest.first?.isWhitespace == true { return true }
                 }
             }
         }
@@ -2319,7 +2368,58 @@ final class GeminiAXDriver: @unchecked Sendable {
         }
         let root = findContentContainer(mw) ?? mw
         // 网络访问确认暂时停用，只自动处理标准工具运行确认
-        return performAllowToolConfirmation(root)
+        if let tool = performAllowToolConfirmation(root) { return tool }
+        if let allowed = performAllowRemoteNetworkAccess(root) { return allowed }
+        // 确认卡也可能是独立 AXWindow，补充扫描其它 Gemini 窗口
+        let rawWindows = axAttr(axApp, kAXWindowsAttribute) as? [AXUIElement] ?? []
+        for w in rawWindows where axString(w, kAXRoleAttribute) == "AXWindow" && !CFEqual(w, mw) {
+            if axString(w, "AXIdentifier") == "open-panel" { continue }
+            if let tool = performAllowToolConfirmation(w) { return tool }
+            if let allowed = performAllowRemoteNetworkAccess(w) { return allowed }
+        }
+        return nil
+    }
+
+    /// 自动点击「在带网络访问的远程计算机上运行」确认卡里的「在此对话中允许」按钮。
+    private func performAllowRemoteNetworkAccess(_ window: AXUIElement) -> String? {
+        var chatButtons: [AXUIElement] = []
+        axFindAll(window, maxDepth: 22, pred: { el in
+            guard axString(el, kAXRoleAttribute) == "AXButton",
+                  axBool(el, kAXEnabledAttribute) == true else { return false }
+            return Self.isAllowInChatButton(
+                title: axString(el, kAXTitleAttribute),
+                desc: axString(el, kAXDescriptionAttribute),
+                id: axString(el, kAXIdentifierAttribute)
+            )
+        }, out: &chatButtons)
+        guard chatButtons.count == 1, let button = chatButtons.first else { return nil }
+
+        // 确认按钮所在卡片包含远程网络提示文案，避免误点其它对话里的同名按钮
+        var cur: AXUIElement? = axParent(button)
+        var matchedPrompt = false
+        for _ in 0..<5 {
+            guard let card = cur else { break }
+            if axFind(card, maxDepth: 10, pred: { el in
+                let role = axString(el, kAXRoleAttribute)
+                guard role == "AXStaticText" || role == "AXHeading" || role == "AXGroup" || role == "AXTextArea" else { return false }
+                return [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains {
+                    Self.isRemoteNetworkAccessPrompt(axString(el, $0))
+                }
+            }) != nil {
+                matchedPrompt = true
+                break
+            }
+            if CFEqual(card, window) { break }
+            cur = axParent(card)
+        }
+        guard matchedPrompt else { return nil }
+        let pressed = axPress(button) == .success
+        PrivateStorage.logMCP(
+            component: "dock",
+            message: pressed ? "[操作] 自动允许远程网络访问（在此对话中允许）" : "WARN 远程网络访问提示：点击「在此对话中允许」失败",
+            stateDir: PrivateStorage.defaultStateDir
+        )
+        return pressed ? "remote_network_access(在此对话中允许)" : nil
     }
 
     /// 打印 AX 树（调试用），写入 mcp.log。
@@ -2419,12 +2519,42 @@ final class GeminiAXDriver: @unchecked Sendable {
             }
         }, out: &titles)
 
+        if titles.isEmpty {
+            // 新版 React 确认卡标题可能只出现在 AXGroup 的 desc 中
+            var groups: [AXUIElement] = []
+            axFindAll(window, maxDepth: promptDepth, pred: { el in
+                guard axString(el, kAXRoleAttribute) == "AXGroup" else { return false }
+                return [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].contains {
+                    Self.isShareInfoConfirmationTitle(axString(el, $0))
+                }
+            }, out: &groups)
+            if groups.count > 1 {
+                // 去掉同时命中标题的祖先 Group，只保留最内层节点
+                let deepest = groups.filter { cand in
+                    !groups.contains { other in
+                        guard !CFEqual(cand, other) else { return false }
+                        var p = axParent(other)
+                        var steps = 0
+                        while let node = p, steps < 10 {
+                            if CFEqual(node, cand) { return true }
+                            p = axParent(node)
+                            steps += 1
+                        }
+                        return false
+                    }
+                }
+                groups = deepest
+            }
+            if groups.count == 1 { titles = groups }
+        }
+
         guard titles.count == 1, let title = titles.first,
               let name = [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute].compactMap({
                   Self.toolConfirmationName(axString(title, $0))
               }).first else { return nil }
 
-        var container = axParent(title)
+        let titleIsGroup = axString(title, kAXRoleAttribute) == "AXGroup"
+        var container: AXUIElement? = titleIsGroup ? title : axParent(title)
         for _ in 0..<3 {
             guard let card = container else { return nil }
             let role = axString(card, kAXRoleAttribute)
@@ -2443,7 +2573,23 @@ final class GeminiAXDriver: @unchecked Sendable {
             }, out: &buttons)
             guard buttons.count <= 1 else { return nil }
             if let button = buttons.first {
-                return axPress(button) == .success ? name : nil
+                var allowedName = name
+                if name == Self.shareInfoToolMarker {
+                    var textEls: [AXUIElement] = []
+                    axFindAll(card, maxDepth: 12, pred: { el in
+                        let r = axString(el, kAXRoleAttribute)
+                        return r == "AXStaticText" || r == "AXHeading" || r == "AXGroup"
+                    }, out: &textEls)
+                    var texts: [String] = []
+                    for el in textEls {
+                        for attr in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+                            let s = axString(el, attr)
+                            if !s.isEmpty { texts.append(s) }
+                        }
+                    }
+                    if let tool = Self.extractShareInfoToolName(from: texts) { allowedName = tool }
+                }
+                return axPress(button) == .success ? allowedName : nil
             }
             if isRoot { break }
             container = axParent(card)

@@ -50,6 +50,10 @@ fi
 cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 mkdir -p "$APP/Contents/Resources/skills/gemini-app"
 cp "$ROOT/Resources/skills/gemini-app/SKILL.md" "$APP/Contents/Resources/skills/gemini-app/SKILL.md"
+mkdir -p "$APP/Contents/Resources/LockedUse"
+cp "$ROOT/LockedUse/install.sh" "$APP/Contents/Resources/LockedUse/install.sh"
+cp "$ROOT/LockedUse/uninstall.sh" "$APP/Contents/Resources/LockedUse/uninstall.sh"
+chmod 755 "$APP/Contents/Resources/LockedUse/install.sh" "$APP/Contents/Resources/LockedUse/uninstall.sh"
 
 # 1. Compile pure-Swift unified main app (zero Python runtime dependency)
 APP_SOURCES=(
@@ -62,6 +66,8 @@ APP_SOURCES=(
   "$ROOT/Dock/DockMCPService.swift"
   "$ROOT/Dock/AgentIntegration.swift"
   "$ROOT/Dock/DockView.swift"
+  "$ROOT/LockedUse/LockedUseManager.swift"
+  "$ROOT/LockedUse/LockScreenUnlockTrigger.swift"
 )
 
 xcrun swiftc -O -whole-module-optimization \
@@ -70,6 +76,7 @@ xcrun swiftc -O -whole-module-optimization \
   -framework SwiftUI \
   -framework ServiceManagement \
   -framework Security \
+  -framework IOKit \
   "${APP_SOURCES[@]}" \
   -o "$APP/Contents/MacOS/GeminiHelper"
 strip -x "$APP/Contents/MacOS/GeminiHelper"
@@ -80,6 +87,18 @@ xcrun swiftc -O -whole-module-optimization \
   "$ROOT/Bridge/main.swift" \
   -o "$APP/Contents/MacOS/GeminiHelperBridge"
 strip -x "$APP/Contents/MacOS/GeminiHelperBridge"
+
+# 2b. Compile authorization plugin bundle for locked-use auto unlock
+PLUGIN_BUNDLE="$APP/Contents/Resources/GeminiHelperAuthorizationPlugin.bundle"
+mkdir -p "$PLUGIN_BUNDLE/Contents/MacOS"
+cp "$ROOT/LockedUse/PluginInfo.plist" "$PLUGIN_BUNDLE/Contents/Info.plist"
+FINGERPRINT_LC="$(printf '%s' "$FINGERPRINT" | tr 'A-F' 'a-f')"
+REQ_HEADER="$WORK/plugin_requirement.h"
+printf '#define HELPER_REQUIREMENT "identifier \\"com.geminihelper.local\\" and certificate root = H\\"%s\\""\n#define HELPER_ROOT_SHA1 "%s"\n' "$FINGERPRINT_LC" "$FINGERPRINT_LC" > "$REQ_HEADER"
+xcrun clang -bundle -fPIC -O2 -include "$REQ_HEADER" \
+  -framework Security -framework CoreFoundation \
+  "$ROOT/LockedUse/GeminiHelperAuthorizationPlugin.c" \
+  -o "$PLUGIN_BUNDLE/Contents/MacOS/GeminiHelperAuthorizationPlugin"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -95,11 +114,14 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSAccessibilityUsageDescription</key><string>Gemini Helper 需要辅助功能权限来操作 Gemini.app 与锁屏界面，以完成后台派活、自动确认和锁屏自动解锁。</string>
+  <key>NSScreenCaptureUsageDescription</key><string>Gemini Helper 需要屏幕录制权限来在锁屏时读取界面状态并完成自动解锁派活。</string>
 </dict>
 </plist>
 EOF
 
-# Sign nested executable first, then the outer .app bundle
+# Sign nested executable/bundles first, then the outer .app bundle
+codesign --force --sign "$FINGERPRINT" --timestamp=none "$PLUGIN_BUNDLE"
 codesign --force --sign "$FINGERPRINT" --timestamp=none "$APP/Contents/MacOS/GeminiHelperBridge"
 codesign --force --sign "$FINGERPRINT" --timestamp=none "$APP"
 codesign --verify --deep --strict "$APP"

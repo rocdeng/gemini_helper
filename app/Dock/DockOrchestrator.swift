@@ -120,6 +120,7 @@ final class DockOrchestrator: @unchecked Sendable {
     static let maybeSentCooldownSec: TimeInterval = 120.0
 
     let driver: GeminiAXDriver
+    let lockedUse: LockedUseManager
     let stateDir: URL
     let logDir: URL
 
@@ -142,8 +143,18 @@ final class DockOrchestrator: @unchecked Sendable {
         self.driver = driver
         self.stateDir = stateDir
         self.logDir = logDir
+        self.lockedUse = LockedUseManager(stateDir: logDir)
         _ = try? PrivateStorage.ensurePrivateDir(stateDir)
         loadTasksFromDisk()
+        lockedUse.hasRunningTasks = { [weak self] in
+            self?.hasAnyRunningTask() ?? false
+        }
+    }
+
+    func hasAnyRunningTask() -> Bool {
+        dataLock.lock()
+        defer { dataLock.unlock() }
+        return tasks.values.contains { $0.status == "running" }
     }
 
     // MARK: - Public Pure Helpers (Unit-Testable)
@@ -664,6 +675,7 @@ final class DockOrchestrator: @unchecked Sendable {
 
     func preparePool(dir: String, count: Int = 2) -> DockPreparePoolOutcome {
         let safeCount = max(1, min(count, Self.maxIdleConvsPerMount))
+        _ = lockedUse.ensureUnlockedIfNeeded()
         _ = reconcilePoolWithSidebar(openSidebar: true)
         let resolved = driver.resolveMount(targetDir: dir)
         guard !resolved.mountDir.isEmpty else {
@@ -980,6 +992,7 @@ final class DockOrchestrator: @unchecked Sendable {
             mountDir = resolvedMount.mountDir
         }
         // 派发前先对账，清理用户已删除的旧会话，避免把陈旧记录当成可用会话
+        _ = lockedUse.ensureUnlockedIfNeeded()
         _ = reconcilePoolWithSidebar(openSidebar: true)
         let ensured = ensureIdleSession(mountDir: mountDir)
         guard ensured.ok else {
@@ -1209,6 +1222,7 @@ final class DockOrchestrator: @unchecked Sendable {
         upsertTask(record)
 
         // 槽位预占与发送必须在同一把 axLock 内，避免与并发 dispatch 的「选槽→发送→预占」交错
+        _ = lockedUse.ensureUnlockedIfNeeded()
         var reservationAcquired = false
         var reservationHolder: String?
         var keepMaybeSentCooldown = false

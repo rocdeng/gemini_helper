@@ -842,17 +842,23 @@ struct StatusPill: View {
     let tint: Color
     var coloredText: Bool = false
     var icon: String? = nil
+    var iconLeading: Bool = false
 
     var body: some View {
         HStack(spacing: 6) {
             Circle()
                 .fill(tint)
                 .frame(width: 6.5, height: 6.5)
+            if let icon, iconLeading {
+                Image(systemName: icon)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
             Text(text)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(coloredText ? tint : .primary.opacity(0.86))
                 .lineLimit(1)
-            if let icon {
+            if let icon, !iconLeading {
                 Image(systemName: icon)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
@@ -1915,6 +1921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var approvalCountdown: ApprovalCountdown?
     private var loginItem: NSMenuItem!
     private var serviceAutostartItem: NSMenuItem!
+    private var lockedUseItem: NSMenuItem!
     private var lastIconState: MenuBarIconState?
     private let controller = DockController()
     private let claudeDock = ClaudeDockController()
@@ -1938,6 +1945,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(NSMenuItem.separator())
         loginItem = menu.addItem(withTitle: "登录时自动启动", action: #selector(toggleLoginItem), keyEquivalent: "")
         serviceAutostartItem = menu.addItem(withTitle: "自动启动双向通道", action: #selector(toggleServiceAutostart), keyEquivalent: "")
+        lockedUseItem = menu.addItem(withTitle: "锁屏时自动解锁派活", action: #selector(toggleLockedUse), keyEquivalent: "")
         menu.addItem(NSMenuItem.separator())
         let versionItem = menu.addItem(withTitle: "版本 \(AppVersion.display)", action: nil, keyEquivalent: "")
         versionItem.isEnabled = false
@@ -1965,6 +1973,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         closeApprovalWindow()
+        claudeDock.shutdownLockedUse()
         controller.stop()
         claudeDock.stop()
     }
@@ -1995,8 +2004,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func updateMenuState() {
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         serviceAutostartItem.state = controller.autoStartService ? .on : .off
+        lockedUseItem.state = (claudeDock.lockedUseInstalled && claudeDock.lockedUseEnabled && claudeDock.lockedUseFullAccessibility) ? .on : .off
         statusSummaryItem.title = controller.isRunning ? "● \(controller.status)" : "○ \(controller.status)"
         dockSummaryItem.title = claudeDock.isRunning ? "● \(claudeDock.statusText)" : "○ \(claudeDock.statusText)"
+    }
+
+    @objc private func toggleLockedUse() {
+        claudeDock.toggleLockedUse()
+        updateMenuState()
     }
 
     @objc private func toggleLoginItem() {
@@ -2043,6 +2058,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if statusSummaryItem.title != statusTitle { statusSummaryItem.title = statusTitle }
         let dockTitle = claudeDock.isRunning ? "● \(claudeDock.statusText)" : "○ \(claudeDock.statusText)"
         if dockSummaryItem.title != dockTitle { dockSummaryItem.title = dockTitle }
+        updateMenuState()
 
         guard let pending = controller.pending else {
             closeApprovalWindow()

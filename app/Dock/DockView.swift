@@ -8,6 +8,10 @@ final class ClaudeDockController: ObservableObject {
     @Published var isAccessibilityTrusted = false
     @Published var isGeminiInstalled = false
     @Published var isGeminiRunning = false
+    @Published var lockedUseEnabled = false
+    @Published var lockedUseInstalled = false
+    @Published var lockedUseFullAccessibility = false
+    @Published var isInstallingLockedUse = false
     static let allTasksFilter = ""
 
     @Published var connectedFolders: [String] = []
@@ -29,6 +33,8 @@ final class ClaudeDockController: ObservableObject {
     @Published var isPreparingPool = false
     @Published var bannerMessage = ""
     @Published var bannerIsError = false
+    @Published var toastMessage = ""
+    @Published var toastIsError = false
     @Published var justCopiedEndpoint = false
 
     enum AgentKind {
@@ -39,9 +45,9 @@ final class ClaudeDockController: ObservableObject {
     private var mcpService: DockMCPService?
     private var timer: Timer?
     private var bannerDismissWorkItem: DispatchWorkItem?
+    private var toastDismissWorkItem: DispatchWorkItem?
     private var promptWatchTimer: Timer?
     private var isWatchingPrompts = false
-    private var lastPromptCheck = Date()
     private var briefCache: [String: (signature: String, text: String)] = [:]
     private var resultCache: [String: (signature: String, text: String)] = [:]
 
@@ -96,6 +102,9 @@ final class ClaudeDockController: ObservableObject {
 
     init() {
         self.orchestrator = DockOrchestrator()
+        self.lockedUseEnabled = orchestrator.lockedUse.isEnabled
+        self.lockedUseInstalled = orchestrator.lockedUse.isInstalled
+        self.lockedUseFullAccessibility = orchestrator.lockedUse.hasFullAccessibility
         self.tasks = orchestrator.listTasks()
         recomputeFilteredTasks()
         self.selectedTaskID = filteredTasks.first?.taskID
@@ -112,7 +121,135 @@ final class ClaudeDockController: ObservableObject {
                 self.syncPromptWatcher()
             }
         }
+        self.orchestrator.lockedUse.onAccessibilityStateChanged = { [weak self] granted in
+            Task { @MainActor in
+                guard let self else { return }
+                let changed = self.lockedUseFullAccessibility != granted
+                self.lockedUseFullAccessibility = granted
+                if changed && granted && self.lockedUseInstalled && self.lockedUseEnabled {
+                    self.showToast("锁屏派活已完全授权，可以锁屏派活了。", isError: false, autoDismissSec: 5)
+                }
+            }
+        }
         syncPromptWatcher()
+    }
+
+    func setLockedUseEnabled(_ on: Bool) {
+        if on {
+            if !lockedUseInstalled {
+                installLockedUsePlugin()
+                return
+            }
+            if !lockedUseFullAccessibility {
+                guideAndOpenLockedUsePermissionSettings()
+                return
+            }
+        }
+        lockedUseEnabled = on
+        orchestrator.lockedUse.setEnabled(on)
+        refreshLockedUseStatus()
+        if on {
+            showToast("锁屏派活已开启：锁屏时会自动解锁执行派活任务，任务结束或检测到本地输入后立即重新锁屏。", isError: false, autoDismissSec: 5)
+        } else {
+            showToast("锁屏派活已关闭。", isError: false, autoDismissSec: 4)
+        }
+    }
+
+    func guideAndOpenLockedUsePermissionSettings() {
+        let version = ProcessInfo.processInfo.operatingSystemVersion
+        let isNew = version.majorVersion > 27 || (version.majorVersion == 27 && version.minorVersion >= 3)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = isNew ? "需要开启「系统与 App 保护覆盖」权限" : "需要开启「辅助功能」权限"
+        alert.informativeText = isNew
+            ? "锁屏派活需要让 Gemini Helper 控制整台 Mac 和所有 App（不是只控制 Gemini 这 1 个 App）。\n\n请在接下来打开的系统设置中：\n1. 点击列表下方的「+」号\n2. 选择「选择 App…」，添加 /Applications/Gemini Helper.app\n3. 将访问范围设为「控制整台 Mac 和所有 App」（始终允许）\n（如已有 Gemini Helper 的「1 个 App」条目，可先点列表下方的「−」移除再重新添加）\n\n完成后回到 Gemini Helper，顶部会自动变为「锁屏派活已授权」。"
+            : "锁屏派活需要完整的辅助功能权限。\n\n请在接下来打开的系统设置中：\n1. 找到 Gemini Helper\n2. 打开右侧开关\n\n完成后回到 Gemini Helper，顶部会自动变为「锁屏派活已授权」。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "取消")
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if response == .alertFirstButtonReturn {
+            orchestrator.lockedUse.requestFullAccessibilityPrompt()
+            orchestrator.lockedUse.openAccessibilitySettings()
+            showToast(
+                isNew
+                    ? "请在「系统与 App 保护覆盖」中点列表下方「+」号添加 Gemini Helper，并设为「控制整台 Mac 和所有 App」，完成后会自动变绿。"
+                    : "请在「辅助功能」中打开 Gemini Helper 开关，完成后会自动变绿。",
+                isError: false,
+                autoDismissSec: 8
+            )
+        }
+    }
+
+    func installLockedUsePlugin() {
+        guard !isInstallingLockedUse else { return }
+        isInstallingLockedUse = true
+        showToast("等待系统授权（优先触控 ID，失败回退密码）…", isError: false, autoDismissSec: 8)
+        let manager = orchestrator.lockedUse
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = manager.installPluginWithAuthorization()
+            Task { @MainActor in
+                self.isInstallingLockedUse = false
+                self.refreshLockedUseStatus()
+                switch result {
+                case .success:
+                    self.lockedUseEnabled = true
+                    self.refreshLockedUseStatus()
+                    if !self.lockedUseFullAccessibility {
+                        DispatchQueue.main.async {
+                            self.guideAndOpenLockedUsePermissionSettings()
+                        }
+                    } else {
+                        self.showToast("锁屏授权插件安装成功，锁屏派活已开启。", isError: false, autoDismissSec: 5)
+                    }
+                case .cancelled:
+                    self.showToast("已取消管理员授权，未安装锁屏授权插件。", isError: false, autoDismissSec: 4)
+                case .failed(let msg):
+                    self.showToast("安装锁屏授权插件失败：\(msg)", isError: true, autoDismissSec: 8)
+                }
+            }
+        }
+    }
+
+    func uninstallLockedUsePlugin() {
+        guard !isInstallingLockedUse else { return }
+        isInstallingLockedUse = true
+        showToast("等待系统授权卸载锁屏授权插件…", isError: false, autoDismissSec: 8)
+        let manager = orchestrator.lockedUse
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = manager.uninstallPluginWithAuthorization()
+            Task { @MainActor in
+                self.isInstallingLockedUse = false
+                self.refreshLockedUseStatus()
+                switch result {
+                case .success:
+                    self.lockedUseEnabled = false
+                    self.showToast("锁屏授权插件已卸载。", isError: false, autoDismissSec: 4)
+                case .cancelled:
+                    self.showToast("已取消管理员授权，未卸载。", isError: false, autoDismissSec: 4)
+                case .failed(let msg):
+                    self.showToast("卸载锁屏授权插件失败：\(msg)", isError: true, autoDismissSec: 8)
+                }
+            }
+        }
+    }
+
+    func toggleLockedUse() {
+        if lockedUseInstalled && lockedUseEnabled && lockedUseFullAccessibility {
+            setLockedUseEnabled(false)
+        } else {
+            setLockedUseEnabled(true)
+        }
+    }
+
+    func refreshLockedUseStatus() {
+        lockedUseEnabled = orchestrator.lockedUse.isEnabled
+        lockedUseInstalled = orchestrator.lockedUse.isInstalled
+        lockedUseFullAccessibility = orchestrator.lockedUse.hasFullAccessibility
+    }
+
+    func shutdownLockedUse() {
+        orchestrator.lockedUse.shutdown()
     }
 
     func setEnvironmentRefreshActive(_ active: Bool) {
@@ -129,33 +266,28 @@ final class ClaudeDockController: ObservableObject {
     }
 
     private func syncPromptWatcher() {
-        if activeTaskCount > 0 {
-            guard promptWatchTimer == nil else { return }
-            lastPromptCheck = .distantPast
-            promptWatchTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.watchPrompts() }
-            }
-        } else {
-            promptWatchTimer?.invalidate()
-            promptWatchTimer = nil
+        // 常驻监控：有派活任务或 Gemini 在前台时 5 秒一次，其余空闲时 30 秒一次
+        promptWatchTimer?.invalidate()
+        let geminiFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == GeminiAXDriver.geminiBundleID
+        let interval: TimeInterval = (activeTaskCount > 0 || geminiFrontmost) ? 5.0 : 30.0
+        promptWatchTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+            Task { @MainActor in self?.watchPrompts() }
         }
     }
 
     private var isScreenLocked: Bool {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        return (session["CGSSessionScreenIsLocked"] as? Bool) ?? false
+        if let b = session["CGSSessionScreenIsLocked"] as? Bool { return b }
+        if let n = session["CGSSessionScreenIsLocked"] as? NSNumber { return n.boolValue }
+        return false
     }
 
     private func watchPrompts() {
-        guard activeTaskCount > 0 else {
+        let geminiRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: GeminiAXDriver.geminiBundleID).isEmpty
+        guard geminiRunning, AXIsProcessTrusted(), !isWatchingPrompts, !isScreenLocked else {
             syncPromptWatcher()
             return
         }
-        let geminiRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: GeminiAXDriver.geminiBundleID).isEmpty
-        guard geminiRunning, AXIsProcessTrusted(), !isWatchingPrompts, !isScreenLocked else { return }
-        let now = Date()
-        guard now.timeIntervalSince(lastPromptCheck) >= 5.0 else { return }
-        lastPromptCheck = now
         isWatchingPrompts = true
         let orchestrator = self.orchestrator
         DispatchQueue.global(qos: .utility).async {
@@ -165,10 +297,11 @@ final class ClaudeDockController: ObservableObject {
                 if let allowed {
                     PrivateStorage.logMCP(
                         component: "dock",
-                        message: "[操作] 任务监控自动允许 \(allowed)",
+                        message: "[操作] 常驻监控自动允许 \(allowed)",
                         stateDir: PrivateStorage.defaultStateDir
                     )
                 }
+                self.syncPromptWatcher()
             }
         }
     }
@@ -255,6 +388,27 @@ final class ClaudeDockController: ObservableObject {
         bannerDismissWorkItem?.cancel()
         bannerDismissWorkItem = nil
         bannerMessage = ""
+    }
+
+    func showToast(_ message: String, isError: Bool, autoDismissSec: Double = 5) {
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        toastMessage = message
+        toastIsError = isError
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                self.toastMessage = ""
+            }
+        }
+        toastDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + autoDismissSec, execute: work)
+    }
+
+    func clearToast() {
+        toastDismissWorkItem?.cancel()
+        toastDismissWorkItem = nil
+        toastMessage = ""
     }
 
     func preparePool(count: Int = 2) {
@@ -526,6 +680,24 @@ struct ClaudeDockWorkspaceView: View {
                         .liquidGlassButton()
                         .controlSize(.small)
                     }
+                    if dock.lockedUseInstalled && dock.lockedUseEnabled && dock.lockedUseFullAccessibility {
+                        StatusPill(text: "锁屏派活已授权", tint: .green, icon: "lock.shield", iconLeading: true)
+                    } else {
+                        Button {
+                            dock.setLockedUseEnabled(true)
+                        } label: {
+                            StatusPill(
+                                text: dock.isInstallingLockedUse ? "等待系统授权…" : "锁屏派活授权",
+                                tint: .orange,
+                                coloredText: true,
+                                icon: "lock.shield",
+                                iconLeading: true
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(dock.isInstallingLockedUse)
+                        .help("点击安装锁屏授权插件（优先触控 ID，失败回退密码）")
+                    }
                     StatusPill(
                         text: dock.isGeminiRunning ? "Gemini.app 运行中" : (dock.isGeminiInstalled ? "Gemini.app 未启动" : "未安装 Gemini.app"),
                         tint: dock.isGeminiRunning ? .green : (dock.isGeminiInstalled ? .secondary : .red)
@@ -557,15 +729,6 @@ struct ClaudeDockWorkspaceView: View {
                             .font(.caption.weight(.medium))
                     }
                     .liquidGlassButton(prominent: !dock.isAllTasksSelected && (dock.poolSlots[dock.selectedFolder] ?? 0) == 0 && !dock.connectedFolders.isEmpty)
-                    .disabled(dock.isAllTasksSelected || dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
-
-                    Button {
-                        dock.preparePool(count: 2)
-                    } label: {
-                        Label("预建 2 会话", systemImage: "rectangle.stack.fill.badge.plus")
-                            .font(.caption.weight(.medium))
-                    }
-                    .liquidGlassButton()
                     .disabled(dock.isAllTasksSelected || dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
 
                     Menu {
@@ -794,5 +957,27 @@ struct ClaudeDockWorkspaceView: View {
                 .liquidGlassPanel(cornerRadius: 20)
             }
         }
+        .overlay(alignment: .bottom) {
+            if !dock.toastMessage.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: dock.toastIsError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                        .foregroundStyle(dock.toastIsError ? .orange : .blue)
+                    Text(dock.toastMessage)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .liquidGlassCapsule(tint: (dock.toastIsError ? Color.orange : Color.blue).opacity(0.3))
+                .shadow(radius: 8)
+                .padding(.horizontal, 24)
+                .padding(.bottom, 18)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: dock.toastMessage)
     }
 }
