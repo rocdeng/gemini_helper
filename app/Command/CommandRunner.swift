@@ -162,7 +162,10 @@ final class CommandRunner: @unchecked Sendable {
         ],
     ]
 
-    let roots: [URL]
+    private let rootsLock = NSLock()
+    private var storedRoots: [URL]
+    /// 授权根目录。可在运行中通过 updateRoots 修改。
+    var roots: [URL] { rootsLock.withLock { storedRoots } }
     let stateDir: URL
     let approvalTimeout: TimeInterval
     /// 单次工具调用最多阻塞的秒数，超过后返回 pending。测试中可调小。
@@ -193,24 +196,30 @@ final class CommandRunner: @unchecked Sendable {
         approvalTimeout: TimeInterval = CommandRunner.approvalTimeoutSec,
         inlineWait: TimeInterval = CommandRunner.inlineWaitSec
     ) throws {
-        let fm = FileManager.default
+        self.storedRoots = try Self.validatedRoots(roots)
+        self.stateDir = stateDir
+        self.approvalTimeout = approvalTimeout
+        self.inlineWait = inlineWait
+    }
+
+    private static func validatedRoots(_ roots: [String]) throws -> [URL] {
         let resolved = roots.map { raw -> URL in
             let expanded = (raw as NSString).expandingTildeInPath
             return URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath()
         }
-        guard !resolved.isEmpty else {
-            throw CommandToolError.invalid("至少需要一个已存在的授权根目录")
-        }
         for root in resolved {
             var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
+            guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDir), isDir.boolValue else {
                 throw CommandToolError.invalid("至少需要一个已存在的授权根目录")
             }
         }
-        self.roots = resolved
-        self.stateDir = stateDir
-        self.approvalTimeout = approvalTimeout
-        self.inlineWait = inlineWait
+        return resolved
+    }
+
+    /// roots 可以为空（用户尚未指定），此时只有文件通道白名单里的目录可用。
+    func updateRoots(_ roots: [String]) throws {
+        let resolved = try Self.validatedRoots(roots)
+        rootsLock.withLock { storedRoots = resolved }
     }
 
     func resolveExecutable(_ command: String) throws -> String {
@@ -231,13 +240,18 @@ final class CommandRunner: @unchecked Sendable {
         throw CommandToolError.invalid("找不到可执行程序：\(command)")
     }
 
-    func resolveCwd(_ raw: Any?) throws -> URL {
+    /// extraRoots 供文件通道使用：白名单目录本身即授权，不扩大 MCP 通道的范围。
+    func resolveCwd(_ raw: Any?, extraRoots: [URL] = []) throws -> URL {
         guard let str = raw as? String, !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CommandToolError.invalid("cwd 必须是项目目录内的绝对路径")
         }
         let expanded = (str as NSString).expandingTildeInPath
         let resolved = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath()
-        let allowed = roots.contains { root in
+        let candidates = roots + extraRoots
+        guard !candidates.isEmpty else {
+            throw CommandToolError.invalid("尚未指定授权根目录，请在 Gemini Helper 的「白名单」里设置")
+        }
+        let allowed = candidates.contains { root in
             if resolved.path == root.path { return true }
             let prefix = root.path.hasSuffix("/") ? root.path : (root.path + "/")
             return resolved.path.hasPrefix(prefix)
@@ -390,7 +404,7 @@ final class CommandRunner: @unchecked Sendable {
     }
 
     /// 解析并校验参数，不执行命令。
-    func prepare(arguments: [String: Any]) throws -> PreparedCommand {
+    func prepare(arguments: [String: Any], extraRoots: [URL] = []) throws -> PreparedCommand {
         let commandObj = arguments["command"] ?? "/bin/pwd"
         guard let command = commandObj as? String, !command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw CommandToolError.invalid("command 必须是非空字符串")
@@ -400,7 +414,7 @@ final class CommandRunner: @unchecked Sendable {
             throw CommandToolError.invalid("args 必须是字符串数组")
         }
         let executablePath = try resolveExecutable(command)
-        let cwdURL = try resolveCwd(arguments["cwd"])
+        let cwdURL = try resolveCwd(arguments["cwd"], extraRoots: extraRoots)
 
         let timeoutSec: Double
         if let t = arguments["timeout_sec"] {
@@ -502,6 +516,26 @@ final class CommandRunner: @unchecked Sendable {
                 isError: true
             )
         }
+    }
+
+    /// 供文件通道调用：阻塞到命令结束（含人工审批），并写入请求日志。
+    func runFromFileChannel(arguments: [String: Any], project: URL) -> CommandOutcome {
+        let started = CFAbsoluteTimeGetCurrent()
+        let outcome: CommandOutcome
+        do {
+            let prepared = try prepare(arguments: arguments, extraRoots: [project])
+            outcome = execute(prepared, job: CommandJob(id: prepared.jobID))
+        } catch {
+            outcome = CommandOutcome(payload: ["error": error.localizedDescription], isError: true)
+        }
+        PrivateStorage.logRequest(
+            request: ["method": "tools/call", "name": "file_channel", "arguments": arguments],
+            result: Self.toolResult(outcome.payload, isError: outcome.isError),
+            durationMS: Int(((CFAbsoluteTimeGetCurrent() - started) * 1000.0).rounded()),
+            stateDir: stateDir
+        )
+        onLogUpdated?()
+        return outcome
     }
 
     /// 登记任务并在后台开始审批与执行。

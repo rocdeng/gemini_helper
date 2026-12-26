@@ -583,6 +583,114 @@ struct TestRunner {
             expect(store.mounts["/proj"]?.first?.taskID == "task-B", "slot holder updated to task-B after reclaim")
         }
 
+        runTest("FileCommandChannel script round trip, approval and limits") {
+            let tmp = try makeTempDir("gh-file")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let rootDir = tmp.appendingPathComponent("root", isDirectory: true)
+            let projectDir = rootDir.appendingPathComponent("proj", isDirectory: true)
+            let outsideDir = tmp.appendingPathComponent("outside", isDirectory: true)
+            let stateDir = tmp.appendingPathComponent("state", isDirectory: true)
+            try FileManager.default.createDirectory(at: projectDir, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: outsideDir, withIntermediateDirectories: true)
+            let runner = try CommandRunner(roots: [rootDir.path], stateDir: stateDir, approvalTimeout: 20)
+            let empty = FileChannelManager(stateDir: stateDir)
+            empty.attach(runner: runner)
+            expect(empty.snapshot().entries.isEmpty, "no config means empty whitelist")
+            empty.detach()
+
+            // 早期的纯字符串格式仍可读取
+            try FileManager.default.createDirectory(at: stateDir, withIntermediateDirectories: true)
+            try JSONSerialization.data(withJSONObject: ["projects": [projectDir.path]])
+                .write(to: stateDir.appendingPathComponent(FileChannelManager.configName))
+            let manager = FileChannelManager(stateDir: stateDir)
+            manager.attach(runner: runner)
+            defer { manager.detach() }
+            expect(manager.snapshot().activePaths.count == 1, "legacy entry is active, got \(manager.snapshot().activePaths)")
+
+            let other = rootDir.appendingPathComponent("other", isDirectory: true)
+            try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+            let script = other.appendingPathComponent(".gemini-task/host").path
+            manager.setAutoAddOnDispatch(false)
+            expect(!manager.prepareForDispatch(other.path), "auto add disabled keeps new project out")
+            expect(!FileManager.default.fileExists(atPath: script), "no script when not whitelisted")
+            manager.setAutoAddOnDispatch(true)
+            expect(manager.prepareForDispatch(other.path), "auto add enables the project on dispatch")
+            expect(FileManager.default.isExecutableFile(atPath: script), "script is written and executable")
+            let reloaded = FileChannelManager(stateDir: stateDir).snapshot()
+            expect(reloaded.entries.contains { $0.path.hasSuffix("/other") && $0.source == .dispatch }, "dispatch source persisted, got \(reloaded.entries)")
+            expect(!manager.prepareForDispatch("/usr/bin"), "directory outside roots is refused")
+
+            manager.remove(manager.snapshot().entries.first { $0.path.hasSuffix("/other") }!.path)
+            expect(!FileManager.default.fileExists(atPath: script), "removing from whitelist deletes the script")
+            expect(!manager.snapshot().entries.contains { $0.path.hasSuffix("/other") }, "entry removed")
+
+            // 根目录之外：派活不会自动加入，手动添加后即授权
+            expect(!manager.prepareForDispatch(outsideDir.path), "outside roots is never auto added")
+            expect(try manager.add(outsideDir.path, source: .manual), "manual add outside roots is allowed")
+            expect(manager.prepareForDispatch(outsideDir.path), "whitelisted outside directory works for dispatch")
+            let outsideRun = Process()
+            outsideRun.executableURL = URL(fileURLWithPath: "/bin/bash")
+            outsideRun.arguments = [outsideDir.appendingPathComponent(".gemini-task/host").path, "pwd"]
+            outsideRun.currentDirectoryURL = outsideDir
+            let outsidePipe = Pipe()
+            outsideRun.standardOutput = outsidePipe
+            try outsideRun.run()
+            outsideRun.waitUntilExit()
+            let outsideOutput = String(decoding: outsidePipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            expect(outsideRun.terminationStatus == 0 && outsideOutput.trimmingCharacters(in: .newlines).hasSuffix("/outside"), "script runs in the whitelisted outside directory, got \(outsideOutput)")
+            expect((try? runner.resolveCwd(outsideDir.path)) == nil, "MCP channel scope is unchanged")
+            expect((try? runner.updateRoots([tmp.appendingPathComponent("missing").path])) == nil, "missing root is refused")
+            expect((try? runner.resolveCwd(projectDir.path)) != nil, "old root stays after a refused update")
+            try runner.updateRoots([outsideDir.path])
+            expect((try? runner.resolveCwd(outsideDir.path)) != nil, "new root applies immediately")
+            expect((try? runner.resolveCwd(projectDir.path)) == nil, "old root no longer applies")
+            try runner.updateRoots([])
+            expect((try? runner.resolveCwd(rootDir.path)) == nil, "no root means MCP commands are refused")
+            expect((try? CommandRunner(roots: [], stateDir: stateDir)) != nil, "service can start before a root is chosen")
+            try runner.updateRoots([rootDir.path])
+            expect((try? FileChannelManager.directoryPath(tmp.path, home: projectDir)) == nil, "ancestor of home is refused")
+            expect((try? FileChannelManager.directoryPath(projectDir.path, home: projectDir)) == nil, "home itself is refused")
+
+            expect(DockOrchestrator.hostScriptHint(nil, prefix: "4. ").isEmpty, "no hint without a channel")
+            expect(DockOrchestrator.hostScriptHint("/a b/it's/host", prefix: "").contains("'/a b/it'\\''s/host'"), "script path is shell quoted")
+
+            func host(_ args: [String], cwd: URL) throws -> (Int32, String, String) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/bin/bash")
+                proc.arguments = [projectDir.appendingPathComponent(".gemini-task/host").path] + args
+                proc.currentDirectoryURL = cwd
+                let out = Pipe(), err = Pipe()
+                proc.standardOutput = out
+                proc.standardError = err
+                try proc.run()
+                proc.waitUntilExit()
+                return (proc.terminationStatus,
+                        String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self),
+                        String(decoding: err.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self))
+            }
+
+            let echo = try host(["echo", "a b", "", "中文\n第二行", "$(x)"], cwd: projectDir)
+            expect(echo.0 == 0 && echo.1 == "a b  中文\n第二行 $(x)\n", "arguments survive unchanged, got \(echo)")
+
+            let outside = try host(["pwd"], cwd: tmp)
+            expect(outside.1.trimmingCharacters(in: .newlines).hasSuffix("/proj"), "cwd outside the project falls back to the project, got \(outside)")
+
+            let fail = try host(["ls", "does-not-exist"], cwd: projectDir)
+            expect(fail.0 != 0 && !fail.2.isEmpty, "exit code and stderr are passed through, got \(fail)")
+
+            runner.onPendingChanged = { pending in
+                if let pending { _ = runner.submitDecision(jobID: pending.job_id, action: "reject") }
+            }
+            let victim = projectDir.appendingPathComponent("victim.txt")
+            try "x".write(to: victim, atomically: true, encoding: .utf8)
+            let rejected = try host(["rm", "victim.txt"], cwd: projectDir)
+            expect(rejected.0 == 126, "rejected destructive command exits 126, got \(rejected)")
+            expect(FileManager.default.fileExists(atPath: victim.path), "rejected rm keeps the file")
+
+            expect(FileCommandChannel.parseRequest(Data("a".utf8)) == nil, "unterminated request rejected")
+            expect(!FileCommandChannel.isValidID("../x"), "path-like id rejected")
+        }
+
         print("\nSummary: \(passedTests) passed, \(failedTests) failed")
         exit(failedTests == 0 ? 0 : 1)
     }

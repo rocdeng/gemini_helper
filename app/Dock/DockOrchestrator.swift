@@ -125,6 +125,8 @@ final class DockOrchestrator: @unchecked Sendable {
     let logDir: URL
 
     var onTasksChanged: (@Sendable ([DockTaskRecord]) -> Void)?
+    /// 派活前为项目开启文件通道；返回 true 时在任务消息里告诉 Gemini 使用 host 脚本。
+    var prepareFileChannel: (@Sendable (String) -> Bool)?
 
     private let axLock = AXOperationLock()
     private let dataLock = NSLock()
@@ -212,7 +214,8 @@ final class DockOrchestrator: @unchecked Sendable {
         mountDir: String,
         briefPath: String,
         resultPath: String,
-        alivePath: String
+        alivePath: String,
+        hostScript: String? = nil
     ) -> String {
         let relBrief = relativePath(briefPath, from: mountDir)
         let relResult = relativePath(resultPath, from: mountDir)
@@ -223,7 +226,7 @@ final class DockOrchestrator: @unchecked Sendable {
         执行要求：
         1. 如需较长时间操作，可定期更新心跳文件 \(relAlive) 表示仍在推进。
         2. 完成后，将完整中文交付结果写入：\(relResult)（绝对路径 \(resultPath)），并在文件最后一行单独写上 DONE（无前后标点或代码块）。
-        3. 若遇到无法继续的阻塞，也请在结果文件中写明原因并在最后一行写 DONE。
+        3. 若遇到无法继续的阻塞，也请在结果文件中写明原因并在最后一行写 DONE。\(hostScriptHint(hostScript, prefix: "4. "))
         """
     }
 
@@ -232,15 +235,27 @@ final class DockOrchestrator: @unchecked Sendable {
         targetDir: String,
         mountDir: String,
         briefPath: String,
-        resultPath: String
+        resultPath: String,
+        hostScript: String? = nil
     ) -> String {
         let relBrief = relativePath(briefPath, from: mountDir)
         let relResult = relativePath(resultPath, from: mountDir)
         return """
         [gapp-followup \(taskID)] 请在当前项目工作目录 \(targetDir)（挂载根目录 \(mountDir)）中继续处理追问。
         请立即读取追问说明：\(relBrief)（绝对路径 \(briefPath)）。
-        完成后将本次追问的完整结果写入：\(relResult)（绝对路径 \(resultPath)），并在最后一行单独写上 DONE。
+        完成后将本次追问的完整结果写入：\(relResult)（绝对路径 \(resultPath)），并在最后一行单独写上 DONE。\(hostScriptHint(hostScript, prefix: ""))
         """
+    }
+
+    static func hostScriptHint(_ script: String?, prefix: String) -> String {
+        guard let script else { return "" }
+        let quoted = "'" + script.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        return "\n\(prefix)需要本机凭据或联网时（如 git push/pull/fetch、gh、下载），用自带的 run_command 执行 `bash \(quoted) <命令> <参数>`，不要申请联网权限；管道和重定向写在这条命令外面。"
+    }
+
+    /// 项目的 host 脚本路径；文件通道不可用时为 nil。
+    private func hostScriptPath(for dir: String) -> String? {
+        prepareFileChannel?(dir) == true ? dir + "/.gemini-task/host" : nil
     }
 
     static func buildContinuePrompt(resultPath: String, mountDir: String) -> String {
@@ -1024,7 +1039,8 @@ final class DockOrchestrator: @unchecked Sendable {
             mountDir: mountDir,
             briefPath: briefURL.path,
             resultPath: resultURL.path,
-            alivePath: aliveURL.path
+            alivePath: aliveURL.path,
+            hostScript: hostScriptPath(for: canonDir)
         )
 
         var record: DockTaskRecord
@@ -1192,7 +1208,8 @@ final class DockOrchestrator: @unchecked Sendable {
             targetDir: prev.dir,
             mountDir: prev.mountDir,
             briefPath: briefURL.path,
-            resultPath: resultURL.path
+            resultPath: resultURL.path,
+            hostScript: hostScriptPath(for: prev.dir)
         )
 
         var record: DockTaskRecord

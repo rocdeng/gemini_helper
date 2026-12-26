@@ -232,10 +232,34 @@ final class DockController: ObservableObject {
         record.canAlwaysAllow && !isPermanentlyAllowed(record)
     }
 
+    private static let authorizedRootKey = "authorizedRoot"
+    /// 是否已指定授权根目录。没有默认值，未指定前 MCP 命令和派活自动加入不可用。
+    @Published var rootConfigured = UserDefaults.standard.string(forKey: authorizedRootKey) != nil
+
+    var authorizedRoot: String { roots.first ?? "" }
+
+    private func runningStatus(port: UInt16) -> String {
+        rootConfigured ? "本机服务运行中 (:\(port))" : "请先指定授权根目录"
+    }
+
+    /// 修改授权根目录并立即生效，不重启服务，避免中断正在执行的命令。
+    func setAuthorizedRoot(_ path: String) throws {
+        let canonical = try FileChannelManager.directoryPath(path)
+        try commandService?.runner.updateRoots([canonical])
+        UserDefaults.standard.set(canonical, forKey: Self.authorizedRootKey)
+        roots = [canonical]
+        rootConfigured = true
+        if let service = commandService {
+            status = runningStatus(port: service.boundPort)
+        }
+        // 派活自动加入的白名单条目按新根目录重新判断
+        if let service = commandService {
+            FileChannelManager.shared.attach(runner: service.runner)
+        }
+    }
+
     init() {
-        let defaultRoot = UserDefaults.standard.string(forKey: "authorizedRoot")
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/Coding").path
-        roots = [defaultRoot]
+        roots = UserDefaults.standard.string(forKey: Self.authorizedRootKey).map { [$0] } ?? []
         refresh()
     }
 
@@ -337,7 +361,7 @@ final class DockController: ObservableObject {
         for line in content.split(separator: "\n", omittingEmptySubsequences: true).suffix(200) where line.contains("[bridge]") {
             if line.contains("桥接进程启动") {
                 latest = .connected
-            } else if line.contains("桥接已断开") || line.contains("ERROR 转发失败") {
+            } else if line.contains("ERROR 转发失败") || (line.contains("桥接已断开") && !line.contains("属正常行为")) {
                 latest = .disconnected
             }
         }
@@ -452,9 +476,10 @@ final class DockController: ObservableObject {
             }
             try service.start()
             commandService = service
+            FileChannelManager.shared.attach(runner: service.runner)
             isRunning = true
             isStarting = false
-            status = "本机服务运行中 (:\(service.boundPort))"
+            status = runningStatus(port: service.boundPort)
         } catch {
             commandService = nil
             isRunning = false
@@ -464,6 +489,7 @@ final class DockController: ObservableObject {
     }
 
     func stop() {
+        FileChannelManager.shared.detach()
         commandService?.stop()
         commandService = nil
         pending = nil
@@ -971,6 +997,7 @@ struct RootView: View {
     @ObservedObject var claudeDock: ClaudeDockController
     let onOpenMCPLogs: () -> Void
     @Environment(\.colorScheme) private var colorScheme
+    @State private var showFileChannels = false
 
     private static let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
@@ -1007,11 +1034,16 @@ struct RootView: View {
                                 Text("Gemini Helper")
                                     .font(.title3.weight(.semibold))
                                     .lineLimit(1)
+                                    .fixedSize()
                                 Text(AppVersion.display)
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
                             }
+                        }
+                        .frame(height: 18, alignment: .center)
+
+                        HStack(alignment: .center, spacing: 8) {
                             Button {
                                 if controller.activeTab == .command {
                                     let wrapper = PrivateStorage.defaultStateDir.appendingPathComponent("gemini-helper-bridge").path
@@ -1034,20 +1066,19 @@ struct RootView: View {
                             }
                             .buttonStyle(.plain)
                             .help(controller.activeTab == .command ? "点击复制 Gemini 本地 MCP 连接器命令" : "")
-                        }
-                        .frame(height: 26, alignment: .center)
 
-                        HStack(alignment: .center, spacing: 4) {
-                            Circle()
-                                .fill((controller.activeTab == .command ? controller.connectionStatus == .connected : claudeDock.isRunning) ? Color.green : Color.secondary)
-                                .frame(width: 6, height: 6)
-                            Text(controller.activeTab == .command ? controller.connectionStatus.label : claudeDock.endpointURL)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
+                            HStack(alignment: .center, spacing: 4) {
+                                Circle()
+                                    .fill((controller.activeTab == .command ? controller.connectionStatus == .connected : claudeDock.isRunning) ? Color.green : Color.secondary)
+                                    .frame(width: 6, height: 6)
+                                Text(controller.activeTab == .command ? controller.connectionStatus.label : claudeDock.endpointURL)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
                         }
-                        .frame(height: 16, alignment: .center)
+                        .frame(height: 24, alignment: .center)
                     }
                     .frame(height: 44, alignment: .center)
 
@@ -1064,6 +1095,9 @@ struct RootView: View {
                     .onChange(of: controller.activeTab) { _, tab in
                         if tab == .dock {
                             claudeDock.refreshEnvironment(reconcilePool: true)
+                            if !controller.rootConfigured {
+                                showFileChannels = true
+                            }
                         }
                     }
 
@@ -1093,6 +1127,15 @@ struct RootView: View {
                         }
                         .liquidGlassButton()
                         .disabled(controller.activeTab == .command ? (!controller.isRunning && !controller.isStarting) : !claudeDock.isRunning)
+
+                        Button {
+                            showFileChannels = true
+                        } label: {
+                            Label("白名单", systemImage: "folder.badge.gearshape")
+                                .font(.callout.weight(.medium))
+                        }
+                        .liquidGlassButton()
+                        .help("管理文件通道白名单目录")
 
                         Button {
                             onOpenMCPLogs()
@@ -1133,6 +1176,9 @@ struct RootView: View {
             .padding(.bottom, 18)
         }
         .frame(minWidth: 820, minHeight: 500)
+        .sheet(isPresented: $showFileChannels) {
+            FileChannelSheet(controller: controller)
+        }
         .overlay(alignment: .bottom) {
             if controller.showCopyToast {
                 HStack(spacing: 8) {

@@ -61,6 +61,8 @@ APP_SOURCES=(
   "$ROOT/Shared/PrivateStorage.swift"
   "$ROOT/Server/LocalHTTPServer.swift"
   "$ROOT/Command/CommandRunner.swift"
+  "$ROOT/Command/FileCommandChannel.swift"
+  "$ROOT/Command/FileChannelView.swift"
   "$ROOT/Dock/GeminiAXDriver.swift"
   "$ROOT/Dock/DockOrchestrator.swift"
   "$ROOT/Dock/DockMCPService.swift"

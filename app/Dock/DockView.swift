@@ -102,6 +102,7 @@ final class ClaudeDockController: ObservableObject {
 
     init() {
         self.orchestrator = DockOrchestrator()
+        orchestrator.prepareFileChannel = { FileChannelManager.shared.prepareForDispatch($0) }
         self.lockedUseEnabled = orchestrator.lockedUse.isEnabled
         self.lockedUseInstalled = orchestrator.lockedUse.isInstalled
         self.lockedUseFullAccessibility = orchestrator.lockedUse.hasFullAccessibility

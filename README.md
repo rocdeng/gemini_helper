@@ -29,6 +29,29 @@ Gemini 沙箱能力不够时，通过 Helper 在真实用户环境执行命令�
 
 旧版「始终允许」规则不再生效。
 
+### 文件通道（实验）
+
+Gemini 经常在某一轮拿不到 MCP 工具，需要重新 @ 连接器。文件通道绕开 MCP：让 Gemini 用自带的 `run_command` 执行项目里的脚本，Helper 在沙箱外代为执行。
+
+```bash
+bash .gemini-task/host git status
+```
+
+只对**白名单里的项目目录**开启。在主窗口顶部点「白名单」管理：
+
+- **添加目录…**：手动选择，可多选。
+- **导入 Gemini 关联文件夹**：一次加入现有项目。
+- **派活时自动把目标目录加入白名单**：默认开启。派活消息里会同时告诉 Gemini 用脚本执行需要凭据或联网的命令。
+- **移除**：停止监听，并删除该项目里的 `host` 脚本和请求目录。
+
+授权根目录在同一弹窗顶部设置，改后立即生效；授权根目录没有默认值：从未设置过时，切到「Agent 派活」标签会自动弹出这个弹窗，指定之前 MCP 命令和派活自动加入都不可用（白名单里手动添加和导入的目录不受影响）。
+
+手动添加和导入的目录加进名单即视为授权，可以在授权根目录之外，但不能是家目录或它的上级；派活自动加入仍限授权根目录内。MCP 通道的目录限制不变。按项目逐个加：加父目录不会让子项目得到脚本。名单保存在 `~/.local/share/gemini-helper/file-channel.json`。
+
+你自己手动开的会话，需要先让 Gemini 记住使用脚本：在「白名单」弹窗里点「复制指令」，发给任意一个 Gemini 会话一次。派活任务不需要这一步。
+
+审批规则与 MCP 通道相同。**白名单项目里的任何进程都能通过它让 Helper 执行命令**（例如依赖的安装脚本，或同一目录中受沙箱限制的其他 agent），只对信任的项目开启。命令默认 120 秒超时。
+
 ### 配置 Gemini 本地 MCP
 
 在 Gemini App 打开「自定义 → 关联应用（连接器）→ 自定义 → 本地 MCP」：
@@ -110,8 +133,8 @@ xcrun swiftc -O -whole-module-optimization \
   -framework ApplicationServices -framework Cocoa -framework SwiftUI \
   -framework ServiceManagement -framework Security \
   app/Shared/PrivateStorage.swift app/Server/LocalHTTPServer.swift \
-  app/Command/CommandRunner.swift app/Dock/GeminiAXDriver.swift \
-  app/Dock/DockOrchestrator.swift app/Dock/DockMCPService.swift \
+  app/Command/CommandRunner.swift app/Command/FileCommandChannel.swift app/Dock/GeminiAXDriver.swift \
+  app/Dock/DockOrchestrator.swift app/Dock/DockMCPService.swift app/LockedUse/*.swift \
   tests/run_tests.swift -o /tmp/gemini-helper-tests && /tmp/gemini-helper-tests
 
 bash app/build.sh
