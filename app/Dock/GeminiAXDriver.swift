@@ -508,15 +508,7 @@ final class GeminiAXDriver: @unchecked Sendable {
         }
         let absDir = Self.canonicalPath(targetDir)
         let connected = Self.readAuthorizedConnectedFolders()
-        guard let bestRoot = Self.findBestConnectedRoot(targetCanonical: absDir, roots: connected) else {
-            return AXDriverResult(
-                ok: false,
-                code: 13,
-                error: "目录 \(absDir) 未在 Gemini 已连接目录中，请先在 Gemini「设置 → 任务 → 关联的文件夹」添加后再预建会话。",
-                folderMode: "unconnected",
-                targetDir: absDir
-            )
-        }
+        let initialBestRoot = Self.findBestConnectedRoot(targetCanonical: absDir, roots: connected)
         guard let app = ensureGeminiRunning() else {
             return AXDriverResult(ok: false, code: 11, error: "无法启动或连接 /Applications/Gemini.app")
         }
@@ -539,11 +531,12 @@ final class GeminiAXDriver: @unchecked Sendable {
             let r = ensureRestored()
             return AXDriverResult(ok: false, code: 12, error: "未能新建对话或切换到任务模式", prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
         }
-        let conn = connectFolderViaMenu(axApp, targetDir: bestRoot, preferredMountDir: bestRoot)
+        let conn = connectFolderViaMenu(axApp, targetDir: initialBestRoot ?? absDir, preferredMountDir: initialBestRoot)
         let r = ensureRestored()
         if !conn.ok {
             return AXDriverResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", targetDir: absDir, prevApp: snapshot.prevAppName, desktopRestored: r.restored, geminiPrevState: snapshot.geminiPrevState, restoreSteps: r.steps, restoreSec: r.elapsedSec)
         }
+        let bestRoot = conn.mountDir.isEmpty ? (initialBestRoot ?? absDir) : conn.mountDir
         // 给 Gemini 一点时间把全局 MCP 连接器加载进新会话，再发送第一条提示
         Thread.sleep(forTimeInterval: 2.0)
         let sessionTitle = (title?.isEmpty == false ? title! : "[GH] \(URL(fileURLWithPath: bestRoot).lastPathComponent)")
@@ -587,6 +580,15 @@ final class GeminiAXDriver: @unchecked Sendable {
                 if !renamed.ok {
                     Thread.sleep(forTimeInterval: 0.5)
                     renamed = renameConversation(convID: newConvId, title: title)
+                }
+                if renamed.ok {
+                    // Gemini 的自动标题可能在首轮回复后异步生成并覆盖我们的重命名，稍等后复核一次
+                    Thread.sleep(forTimeInterval: 1.5)
+                    let latestDesc = getMainWindow(axApp)
+                        .flatMap { listSidebarConversations($0).first(where: { $0.id == newConvId })?.desc } ?? ""
+                    if !latestDesc.contains(title) {
+                        renamed = renameConversation(convID: newConvId, title: title)
+                    }
                 }
                 if renamed.ok {
                     PrivateStorage.logMCP(component: "dock", message: "[操作] 重命名会话 conv=\(newConvId) title=\(title)", stateDir: PrivateStorage.defaultStateDir)
@@ -739,6 +741,7 @@ final class GeminiAXDriver: @unchecked Sendable {
         }
 
         var renameContainer: AXUIElement?
+        var renameContainerIsSheet = false
         var renameField: AXUIElement?
         _ = waitUntil(timeoutSec: Self.renameFieldAppearTimeoutSec, intervalMs: Self.renamePollIntervalMs) {
             guard let mw = getMainWindow(axApp) else { return false }
@@ -749,6 +752,7 @@ final class GeminiAXDriver: @unchecked Sendable {
                 axString($0, kAXRoleAttribute) == "AXTextField"
             }) {
                 renameContainer = sheet
+                renameContainerIsSheet = true
                 renameField = tf
                 return true
             }
@@ -756,6 +760,7 @@ final class GeminiAXDriver: @unchecked Sendable {
                 axString($0, kAXRoleAttribute) == "AXTextField"
             }) {
                 renameContainer = area
+                renameContainerIsSheet = false
                 renameField = tf
                 return true
             }
@@ -764,13 +769,21 @@ final class GeminiAXDriver: @unchecked Sendable {
         guard let tf = renameField else {
             return AXDriverResult(ok: false, code: 14, error: "重命名后未找到标题输入框")
         }
+        // 先聚焦输入框再写值，确保 AppKit/SwiftUI 文本控件收到编辑状态变化
+        _ = AXUIElementSetAttributeValue(tf, kAXFocusedAttribute as CFString, kCFBooleanTrue)
         guard AXUIElementSetAttributeValue(tf, kAXValueAttribute as CFString, newTitle as CFTypeRef) == .success else {
             return AXDriverResult(ok: false, code: 14, error: "写入重命名标题失败")
         }
         usleep(120_000)
 
+        func sidebarTitleMatches() -> Bool {
+            guard let mw = getMainWindow(axApp) else { return false }
+            guard let current = listSidebarConversations(mw).first(where: { $0.id == convID }) else { return false }
+            return current.desc.contains(newTitle) || axString(current.element, kAXTitleAttribute).contains(newTitle)
+        }
+
         var confirmed = false
-        if let container = renameContainer,
+        if renameContainerIsSheet, let container = renameContainer,
            let confirmBtn = axFind(container, maxDepth: Self.renameMenuItemDepth, pred: {
                guard axString($0, kAXRoleAttribute) == "AXButton" else { return false }
                return Self.isRenameConfirmButton(
@@ -785,21 +798,28 @@ final class GeminiAXDriver: @unchecked Sendable {
         if !confirmed, AXUIElementPerformAction(tf, kAXConfirmAction as CFString) == .success {
             confirmed = true
         }
-        guard confirmed else {
-            return AXDriverResult(ok: false, code: 14, error: "未能确认重命名")
+        // 内联重命名框有时只接受真实回车键提交；补发 Return 到 Gemini 进程
+        var matched = waitUntil(timeoutSec: 1.2, intervalMs: 60) { sidebarTitleMatches() }
+        if !matched {
+            Self.postKeyToPid(app.processIdentifier, key: 36)
+            matched = waitUntil(timeoutSec: 1.5, intervalMs: 60) { sidebarTitleMatches() }
         }
-
-        _ = waitUntil(timeoutSec: Self.renameConfirmWaitSec, intervalMs: Self.renamePollIntervalMs) {
-            guard let mw = getMainWindow(axApp) else { return false }
-            if let current = listSidebarConversations(mw).first(where: { $0.id == convID }) {
-                if current.desc.contains(newTitle) || axString(current.element, kAXTitleAttribute).contains(newTitle) {
-                    return true
-                }
+        guard matched else {
+            if !confirmed {
+                return AXDriverResult(ok: false, code: 14, error: "未能确认重命名")
             }
-            let stillSheet = axFind(mw, maxDepth: Self.renameMenuItemDepth, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }) != nil
-            return !stillSheet
+            return AXDriverResult(ok: false, code: 14, error: "重命名后标题未变更")
         }
         return AXDriverResult(ok: true, code: 0, message: "已重命名会话为 \(newTitle)", convID: convID)
+    }
+
+    private static func postKeyToPid(_ pid: pid_t, key: CGKeyCode) {
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        let down = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true)
+        let up = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)
+        down?.postToPid(pid)
+        usleep(35_000)
+        up?.postToPid(pid)
     }
 
     func dispatch(
@@ -2104,13 +2124,471 @@ final class GeminiAXDriver: @unchecked Sendable {
         return (!executed.isEmpty || planned.isEmpty, executed, elapsed)
     }
 
-    private func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
+    // MARK: - Pure-AX NSOpenPanel Folder Authorization
+
+    private static let folderAliasMap: [String: [String]] = [
+        "desktop": ["Desktop", "桌面"], "桌面": ["Desktop", "桌面"],
+        "documents": ["Documents", "文稿"], "文稿": ["Documents", "文稿"],
+        "downloads": ["Downloads", "下载"], "下载": ["Downloads", "下载"],
+        "applications": ["Applications", "应用程序"], "应用程序": ["Applications", "应用程序"],
+        "users": ["Users", "用户"], "用户": ["Users", "用户"],
+    ]
+
+    private func cleanBidi(_ raw: String) -> String {
+        var out = String.UnicodeScalarView()
+        for scalar in raw.unicodeScalars where !(0x2066...0x2069).contains(scalar.value) {
+            out.append(scalar)
+        }
+        return String(out).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func folderAliases(_ name: String) -> [String] {
+        let clean = cleanBidi(name)
+        if clean.isEmpty { return [] }
+        if let aliases = Self.folderAliasMap[clean.lowercased()] ?? Self.folderAliasMap[clean] {
+            return aliases.contains(clean) ? aliases : [clean] + aliases
+        }
+        return [clean]
+    }
+
+    private func openPanelWhereValue(_ panel: AXUIElement) -> String {
+        guard let btn = axFind(panel, maxDepth: 10, pred: {
+            axString($0, kAXRoleAttribute) == "AXPopUpButton" && axString($0, "AXIdentifier") == "where popup"
+        }) else { return "" }
+        let v = axString(btn, kAXValueAttribute)
+        return cleanBidi(v.isEmpty ? axString(btn, kAXTitleAttribute) : v)
+    }
+
+    private func openPanelRows(_ outline: AXUIElement) -> [AXUIElement] {
+        if let rows = axAttr(outline, "AXRows") as? [AXUIElement], !rows.isEmpty { return rows }
+        return axChildren(outline).filter { axString($0, kAXRoleAttribute) == "AXRow" }
+    }
+
+    private func rowTexts(_ row: AXUIElement) -> [String] {
+        var texts: [String] = []
+        for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            let v = cleanBidi(axString(row, attr))
+            if !v.isEmpty { texts.append(v) }
+        }
+        var nodes: [AXUIElement] = []
+        axFindAll(row, maxDepth: 5, pred: {
+            let r = axString($0, kAXRoleAttribute)
+            return r == "AXTextField" || r == "AXStaticText" || r == "AXCell"
+        }, out: &nodes)
+        for n in nodes {
+            for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                let v = cleanBidi(axString(n, attr))
+                if !v.isEmpty { texts.append(v) }
+            }
+        }
+        return texts
+    }
+
+    private func findOpenPanelRow(panel: AXUIElement, name: String) -> (row: AXUIElement, openTarget: AXUIElement)? {
+        guard let lv = axFind(panel, maxDepth: 14, pred: {
+            axString($0, kAXRoleAttribute) == "AXOutline" && axString($0, "AXIdentifier") == "ListView"
+        }) else { return nil }
+        let aliases = Set(folderAliases(name))
+        for row in openPanelRows(lv) {
+            let texts = rowTexts(row)
+            if texts.contains(where: { aliases.contains($0) }) {
+                var nodes: [AXUIElement] = []
+                axFindAll(row, maxDepth: 4, pred: {
+                    let r = axString($0, kAXRoleAttribute)
+                    return r == "AXTextField" || r == "AXCell"
+                }, out: &nodes)
+                let target = nodes.first(where: { axString($0, kAXRoleAttribute) == "AXTextField" }) ?? nodes.first ?? row
+                return (row, target)
+            }
+        }
+        return nil
+    }
+
+    private func clickOpenPanelSidebarLabel(panel: AXUIElement, labels: [String]) -> Bool {
+        var outlines: [AXUIElement] = []
+        axFindAll(panel, maxDepth: 12, pred: {
+            axString($0, kAXRoleAttribute) == "AXOutline" && axString($0, "AXIdentifier") != "ListView"
+        }, out: &outlines)
+        let want = Set(labels)
+        for outline in outlines {
+            for row in openPanelRows(outline) {
+                guard rowTexts(row).contains(where: { want.contains($0) }) else { continue }
+                if want.contains(openPanelWhereValue(panel)) { return true }
+                _ = AXUIElementSetAttributeValue(row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+                if waitUntil(timeoutSec: 0.8, intervalMs: 30, { want.contains(openPanelWhereValue(panel)) }) { return true }
+                _ = axPress(row)
+                if waitUntil(timeoutSec: 0.8, intervalMs: 30, { want.contains(openPanelWhereValue(panel)) }) { return true }
+            }
+        }
+        return false
+    }
+
+    private func jumpOpenPanelWhere(panel: AXUIElement, labels: [String]) -> Bool {
+        guard let btn = axFind(panel, maxDepth: 10, pred: {
+            axString($0, kAXRoleAttribute) == "AXPopUpButton" && axString($0, "AXIdentifier") == "where popup"
+        }) else { return false }
+        let want = Set(labels)
+        let pressDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self else { pressDone.signal(); return }
+            AXUIElementSetMessagingTimeout(btn, 1.5)
+            _ = self.axPress(btn)
+            pressDone.signal()
+        }
+        var menu: AXUIElement?
+        var items: [AXUIElement] = []
+        _ = waitUntil(timeoutSec: 1.5, intervalMs: 20) {
+            if menu == nil {
+                menu = axFind(btn, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXMenu" })
+                    ?? axFind(panel, maxDepth: 12, pred: { axString($0, kAXRoleAttribute) == "AXMenu" })
+            }
+            if let m = menu {
+                var found: [AXUIElement] = []
+                axFindAll(m, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &found)
+                items = found
+                return !found.isEmpty
+            }
+            return false
+        }
+        defer { _ = pressDone.wait(timeout: .now() + 1.5) }
+        guard let m = menu else { return false }
+        guard let pick = items.first(where: { item in
+            let t = cleanBidi(axString(item, kAXTitleAttribute))
+            let d = cleanBidi(axString(item, kAXDescriptionAttribute))
+            return want.contains(t) || want.contains(d)
+        }) else {
+            _ = axCancel(m)
+            return false
+        }
+        _ = axPress(pick)
+        return waitUntil(timeoutSec: 1.0, intervalMs: 30) { want.contains(openPanelWhereValue(panel)) }
+    }
+
+    private func selectOpenPanelRoot(panel: AXUIElement, target: String) -> String? {
+        let home = Self.canonicalPath(NSHomeDirectory())
+        var bootLabels = ["Macintosh HD", "/"]
+        if let vols = try? FileManager.default.contentsOfDirectory(atPath: "/Volumes") {
+            for v in vols {
+                if let resolved = realpath("/Volumes/\(v)", nil) {
+                    defer { free(resolved) }
+                    if String(cString: resolved) == "/" { bootLabels.insert(v, at: 0) }
+                }
+            }
+        }
+        var roots: [(String, [String])] = [
+            (home + "/Documents", ["Documents", "文稿"]),
+            (home + "/Desktop", ["Desktop", "桌面"]),
+            (home + "/Downloads", ["Downloads", "下载"]),
+            ("/Applications", ["Applications", "应用程序"]),
+            (home, [URL(fileURLWithPath: home).lastPathComponent]),
+            ("/", bootLabels),
+        ]
+        roots = roots.filter { target == $0.0 || target.hasPrefix($0.0 + "/") }
+        roots.sort { $0.0.count > $1.0.count }
+        for (root, labels) in roots {
+            if clickOpenPanelSidebarLabel(panel: panel, labels: labels) { return root }
+            if jumpOpenPanelWhere(panel: panel, labels: labels) { return root }
+            if root == home || root == "/" {
+                for pivot in [["Downloads", "下载"], ["Desktop", "桌面"], ["Documents", "文稿"]] {
+                    if clickOpenPanelSidebarLabel(panel: panel, labels: pivot) {
+                        if jumpOpenPanelWhere(panel: panel, labels: labels) { return root }
+                        break
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func ensureOpenPanelListView(panel: AXUIElement) -> AXUIElement? {
+        if let lv = axFind(panel, maxDepth: 14, pred: {
+            axString($0, kAXRoleAttribute) == "AXOutline" && axString($0, "AXIdentifier") == "ListView"
+        }) { return lv }
+        guard let btn = axFind(panel, maxDepth: 10, pred: { axString($0, "AXIdentifier") == "View Options" }) else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            guard let self else { sem.signal(); return }
+            AXUIElementSetMessagingTimeout(btn, 1.5)
+            _ = self.axPress(btn)
+            sem.signal()
+        }
+        var menu: AXUIElement?
+        var items: [AXUIElement] = []
+        _ = waitUntil(timeoutSec: 1.2, intervalMs: 20) {
+            if menu == nil {
+                menu = axFind(btn, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXMenu" })
+                    ?? axFind(panel, maxDepth: 12, pred: { axString($0, kAXRoleAttribute) == "AXMenu" })
+            }
+            if let m = menu {
+                axFindAll(m, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXMenuItem" }, out: &items)
+                return !items.isEmpty
+            }
+            return false
+        }
+        defer { _ = sem.wait(timeout: .now() + 1.2) }
+        let labels = ["列表", "作为列表", "List", "as List"]
+        if let m = menu {
+            if let item = items.first(where: { item in
+                let t = cleanBidi(axString(item, kAXTitleAttribute))
+                return labels.contains(where: { t == $0 || t.localizedCaseInsensitiveContains($0) })
+            }) {
+                _ = axPress(item)
+            } else {
+                _ = axCancel(m)
+            }
+        }
+        _ = waitUntil(timeoutSec: 1.2, intervalMs: 40) {
+            axFind(panel, maxDepth: 14, pred: {
+                axString($0, kAXRoleAttribute) == "AXOutline" && axString($0, "AXIdentifier") == "ListView"
+            }) != nil
+        }
+        return axFind(panel, maxDepth: 14, pred: {
+            axString($0, kAXRoleAttribute) == "AXOutline" && axString($0, "AXIdentifier") == "ListView"
+        })
+    }
+
+    private func navigateOpenPanel(panel: AXUIElement, target: String) -> String? {
+        guard let root = selectOpenPanelRoot(panel: panel, target: target) else {
+            return "OPEN_PANEL_ROOT_SELECT_FAILED"
+        }
+        guard ensureOpenPanelListView(panel: panel) != nil else {
+            return "OPEN_PANEL_LIST_VIEW_MISSING"
+        }
+        let rel: String
+        if target == root {
+            rel = ""
+        } else if target.hasPrefix(root == "/" ? "/" : root + "/") {
+            rel = String(target.dropFirst(root == "/" ? 1 : root.count + 1))
+        } else {
+            return "OPEN_PANEL_ROOT_MISMATCH"
+        }
+        let segments = rel.split(separator: "/").map(String.init)
+        if segments.isEmpty { return nil }
+        for (idx, seg) in segments.enumerated() {
+            let isLeaf = idx == segments.count - 1
+            var found: (row: AXUIElement, openTarget: AXUIElement)?
+            let appeared = waitUntil(timeoutSec: 2.0, intervalMs: 40) {
+                found = findOpenPanelRow(panel: panel, name: seg)
+                return found != nil
+            }
+            guard appeared, let f = found else {
+                return "OPEN_PANEL_SEGMENT_NOT_FOUND:\(seg)"
+            }
+            _ = AXUIElementPerformAction(f.row, "AXScrollToVisible" as CFString)
+            usleep(80_000)
+            let aliases = folderAliases(seg)
+            _ = AXUIElementPerformAction(f.openTarget, "AXOpen" as CFString)
+            var entered = waitUntil(timeoutSec: 1.5, intervalMs: 30) { aliases.contains(openPanelWhereValue(panel)) }
+            if !entered {
+                _ = AXUIElementSetAttributeValue(f.row, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+                if !isLeaf {
+                    _ = axPress(f.row)
+                    entered = waitUntil(timeoutSec: 1.0, intervalMs: 30) { aliases.contains(openPanelWhereValue(panel)) }
+                } else {
+                    _ = waitUntil(timeoutSec: 0.4, intervalMs: 30) { axBool(f.row, kAXSelectedAttribute) == true }
+                    usleep(200_000)
+                    entered = true
+                }
+            }
+            if !isLeaf && !entered {
+                return "OPEN_PANEL_ENTER_FAILED:\(seg)"
+            }
+        }
+        return nil
+    }
+
+    private func pressOpenPanelOK(panel: AXUIElement, axApp: AXUIElement) -> Bool {
+        let okLabels: Set<String> = ["选择文件夹", "Choose", "Open", "打开"]
+        guard let btn = axFind(panel, maxDepth: 12, pred: { el in
+            if axString(el, "AXIdentifier") == "OKButton" { return true }
+            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+            return okLabels.contains(axString(el, kAXDescriptionAttribute)) || okLabels.contains(axString(el, kAXTitleAttribute))
+        }) else { return false }
+        _ = waitUntil(timeoutSec: 1.0, intervalMs: 30) { axBool(btn, kAXEnabledAttribute) != false }
+        _ = axPress(btn)
+        return waitUntil(timeoutSec: 3.5, intervalMs: 40) { getOpenPanel(axApp) == nil }
+    }
+
+    private func handleFolderConsentSheet(axApp: AXUIElement, target: String) -> (ok: Bool, error: String?) {
+        let base = URL(fileURLWithPath: target).lastPathComponent
+        var sheetEl: AXUIElement?
+        _ = waitUntil(timeoutSec: 2.5, intervalMs: 50) {
+            guard let mw = getMainWindow(axApp) else { return false }
+            if hasSelectedFolderChip(mw, expectedName: base) || hasRemoveFolderButton(mw) { return true }
+            if let sh = axFind(mw, maxDepth: 6, pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSheet" || r == "AXDialog"
+            }) {
+                sheetEl = sh
+                return true
+            }
+            return false
+        }
+        if let mw = getMainWindow(axApp), hasSelectedFolderChip(mw, expectedName: base) || hasRemoveFolderButton(mw) {
+            return (true, nil)
+        }
+        guard let sheet = sheetEl else { return (true, nil) }
+        var texts: [AXUIElement] = []
+        axFindAll(sheet, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXStaticText" }, out: &texts)
+        let joined = texts.map { node -> String in
+            let v = axString(node, kAXValueAttribute)
+            return cleanBidi(v.isEmpty ? axString(node, kAXTitleAttribute) : v)
+        }.filter { !$0.isEmpty }.joined(separator: "\n")
+        let lower = joined.lowercased()
+        let rejects = ["无法添加该文件夹", "folder not allowed", "无法访问此文件夹", "cannot access it", "不支持添加 google 云端硬盘", "google drive folder", "供 gemini 内部使用", "used internally by gemini"]
+        if rejects.contains(where: { lower.contains($0) }) {
+            if let cancel = axFind(sheet, maxDepth: 8, pred: { axString($0, kAXRoleAttribute) == "AXButton" }) { _ = axPress(cancel) }
+            return (false, "Gemini 拒绝添加该文件夹：\(joined.prefix(120))")
+        }
+        let leafAliases = folderAliases(base)
+        let home = Self.canonicalPath(NSHomeDirectory())
+        let tilde = target.hasPrefix(home) ? "~" + target.dropFirst(home.count) : target
+        let pathOK = joined.contains(target) || joined.contains(String(tilde)) || (joined.contains("/") ? false : leafAliases.contains(where: { joined.contains($0) }))
+        if !pathOK {
+            if let cancel = axFind(sheet, maxDepth: 8, pred: {
+                axString($0, "AXIdentifier") == "action-button-2" ||
+                axString($0, kAXDescriptionAttribute) == "取消" || axString($0, kAXDescriptionAttribute) == "Cancel"
+            }) { _ = axPress(cancel) }
+            return (false, "文件夹授权弹窗路径不匹配：\(joined.prefix(120))")
+        }
+        guard let allowBtn = axFind(sheet, maxDepth: 8, pred: { el in
+            guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+            let id = axString(el, "AXIdentifier")
+            let d = axString(el, kAXDescriptionAttribute)
+            return (id == "action-button-1" && (d == "允许" || d == "Allow")) || d == "允许" || d == "Allow"
+        }) else {
+            return (false, "文件夹授权弹窗未找到允许按钮")
+        }
+        _ = axPress(allowBtn)
+        let closed = waitUntil(timeoutSec: 2.5, intervalMs: 50) {
+            guard let mw = getMainWindow(axApp) else { return true }
+            return axFind(mw, maxDepth: 6, pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSheet" || r == "AXDialog"
+            }) == nil
+        }
+        return closed ? (true, nil) : (false, "文件夹授权弹窗未能关闭")
+    }
+
+    private func postKeyComboToPid(_ pid: pid_t, key: CGKeyCode, flags: CGEventFlags) {
+        guard let src = CGEventSource(stateID: .hidSystemState) else { return }
+        let down = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: true)
+        down?.flags = flags
+        let up = CGEvent(keyboardEventSource: src, virtualKey: key, keyDown: false)
+        up?.flags = flags
+        down?.postToPid(pid)
+        usleep(40_000)
+        up?.postToPid(pid)
+    }
+
+    /// 在 NSOpenPanel 中通过 Cmd+Shift+G「前往文件夹」直接输入目标路径跳转。
+    /// 返回 true 表示已进入目标目录（where popup 显示目标或其目录名）。
+    private func jumpOpenPanelByPath(panel: AXUIElement, target: String, pid: pid_t) -> Bool {
+        postKeyComboToPid(pid, key: 5, flags: [.maskCommand, .maskShift])
+        var field: AXUIElement?
+        let appeared = waitUntil(timeoutSec: 2.0, intervalMs: 50) {
+            if let sheet = axFind(panel, maxDepth: 6, pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSheet" || r == "AXDialog"
+            }) {
+                field = axFind(sheet, maxDepth: 8, pred: {
+                    let r = axString($0, kAXRoleAttribute)
+                    return r == "AXTextField" || r == "AXComboBox"
+                })
+                if field != nil { return true }
+            }
+            field = axFind(panel, maxDepth: 8, pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXTextField" || r == "AXComboBox"
+            })
+            return field != nil
+        }
+        guard appeared, let tf = field else { return false }
+        _ = AXUIElementSetAttributeValue(tf, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        _ = AXUIElementSetAttributeValue(tf, kAXValueAttribute as CFString, target as CFTypeRef)
+        usleep(150_000)
+        Self.postKeyToPid(pid, key: 36)
+        let base = URL(fileURLWithPath: target).lastPathComponent
+        let home = Self.canonicalPath(NSHomeDirectory())
+        let tilde = target.hasPrefix(home) ? "~" + target.dropFirst(home.count) : target
+        var aliases = Set(folderAliases(base))
+        aliases.insert(target)
+        aliases.insert(String(tilde))
+        return waitUntil(timeoutSec: 2.5, intervalMs: 60) {
+            let w = openPanelWhereValue(panel)
+            return !w.isEmpty && (aliases.contains(w) || target.hasSuffix("/" + w))
+        }
+    }
+
+    private func addFolderViaOpenPanelAfterMenuPress(axApp: AXUIElement, target: String) -> (ok: Bool, error: String?) {
+        let panelAppeared = waitUntil(timeoutSec: 4.0, intervalMs: 40) { getOpenPanel(axApp) != nil }
+        guard panelAppeared, let panel = getOpenPanel(axApp) else {
+            return (false, "点击添加文件夹后未出现选择文件夹面板")
+        }
+        defer {
+            if let p = getOpenPanel(axApp) {
+                if let menu = axFind(p, maxDepth: 10, pred: { axString($0, kAXRoleAttribute) == "AXMenu" }) { _ = axCancel(menu) }
+                if let cancel = axFind(p, maxDepth: 12, pred: { axString($0, "AXIdentifier") == "CancelButton" }) {
+                    _ = axPress(cancel)
+                } else {
+                    _ = axCancel(p)
+                }
+                _ = waitUntil(timeoutSec: 1.2, intervalMs: 40) { getOpenPanel(axApp) == nil }
+            }
+            if let mw = getMainWindow(axApp), let sh = axFind(mw, maxDepth: 6, pred: {
+                let r = axString($0, kAXRoleAttribute)
+                return r == "AXSheet" || r == "AXDialog"
+            }) {
+                if let cancel = axFind(sh, maxDepth: 8, pred: {
+                    axString($0, "AXIdentifier") == "action-button-2" ||
+                    axString($0, kAXDescriptionAttribute) == "取消" || axString($0, kAXDescriptionAttribute) == "Cancel"
+                }) {
+                    _ = axPress(cancel)
+                } else {
+                    _ = axCancel(sh)
+                }
+            }
+        }
+        let pid = getGeminiApp()?.processIdentifier ?? 0
+        var ready = pid != 0 && jumpOpenPanelByPath(panel: panel, target: target, pid: pid)
+        if !ready {
+            if let err = navigateOpenPanel(panel: panel, target: target) {
+                return (false, "选择文件夹面板导航失败：\(err)")
+            }
+        }
+        if !pressOpenPanelOK(panel: panel, axApp: axApp) {
+            if getOpenPanel(axApp) == nil {
+                return (false, "选择文件夹面板确认失败")
+            }
+            // 直接跳转后 OK 可能因未选中条目不可用，退回逐级导航后再确认一次
+            if let err = navigateOpenPanel(panel: panel, target: target) {
+                return (false, "选择文件夹面板导航失败：\(err)")
+            }
+            if !pressOpenPanelOK(panel: panel, axApp: axApp) {
+                return (false, "选择文件夹面板确认失败")
+            }
+        }
+        let consent = handleFolderConsentSheet(axApp: axApp, target: target)
+        if !consent.ok { return consent }
+        let base = URL(fileURLWithPath: target).lastPathComponent
+        _ = waitUntil(timeoutSec: 2.0, intervalMs: 80) {
+            if let mw = getMainWindow(axApp), hasSelectedFolderChip(mw, expectedName: base) || hasRemoveFolderButton(mw) { return true }
+            return Self.readAuthorizedConnectedFolders().contains { Self.canonicalPath($0) == target }
+        }
+        let roots = Self.readAuthorizedConnectedFolders().map { Self.canonicalPath($0) }
+        let mounted = getMainWindow(axApp).map { hasSelectedFolderChip($0, expectedName: base) || hasRemoveFolderButton($0) } ?? false
+        if roots.contains(target) || mounted { return (true, nil) }
+        return (false, "添加文件夹后未在 Gemini 已连接目录中确认到 \(target)")
+    }
+
+    private func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?, allowAdd: Bool = true) -> FolderConnectOutcome {
         let targetCanonical = Self.canonicalPath(targetDir)
         let authorizedSet = Set(Self.readAuthorizedConnectedFolders())
 
         struct MenuPick {
             var matchedPath: String?
             var pressErr: AXError = .failure
+            var needAdd: Bool = false
         }
 
         let menuRes = withBackgroundFolderMenu(axApp) { menu, items -> (MenuPick, Bool) in
@@ -2134,14 +2612,40 @@ final class GeminiAXDriver: @unchecked Sendable {
             }
             if let pick = chosen {
                 return (MenuPick(matchedPath: pick.path, pressErr: axPress(pick.item)), true)
-            } else {
-                axCancel(menu)
-                return (MenuPick(matchedPath: nil, pressErr: .failure), false)
             }
+            if allowAdd, let addItem = items.first(where: { item in
+                guard axBool(item, kAXEnabledAttribute) != false else { return false }
+                let t = cleanBidi(axString(item, kAXTitleAttribute))
+                let d = cleanBidi(axString(item, kAXDescriptionAttribute))
+                let combined = (t + " " + d).lowercased()
+                return t.contains("添加新文件夹") || t.contains("添加文件夹")
+                    || combined.contains("add new folder") || combined.contains("add folder")
+            }) {
+                return (MenuPick(matchedPath: nil, pressErr: axPress(addItem), needAdd: true), true)
+            }
+            axCancel(menu)
+            return (MenuPick(matchedPath: nil, pressErr: .failure), false)
         }
 
         guard menuRes.ok, let pick = menuRes.value else {
             return FolderConnectOutcome(ok: false, mode: "", mountDir: "", error: menuRes.error)
+        }
+        if pick.needAdd {
+            if pick.pressErr != .success {
+                return FolderConnectOutcome(ok: false, mode: "", mountDir: "", error: "点击添加新文件夹菜单项失败")
+            }
+            if !Self.isAllowedMountRoot(targetCanonical) || targetCanonical == Self.canonicalPath(NSHomeDirectory()) {
+                return FolderConnectOutcome(ok: false, mode: "", mountDir: "", error: "拒绝自动授权该目录：\(targetCanonical)")
+            }
+            let add = addFolderViaOpenPanelAfterMenuPress(axApp: axApp, target: targetCanonical)
+            if !add.ok {
+                return FolderConnectOutcome(ok: false, mode: "unconnected", mountDir: "", error: add.error)
+            }
+            let base = URL(fileURLWithPath: targetCanonical).lastPathComponent
+            if let mw = getMainWindow(axApp), hasSelectedFolderChip(mw, expectedName: base) {
+                return FolderConnectOutcome(ok: true, mode: "exact", mountDir: targetCanonical, error: nil)
+            }
+            return connectFolderViaMenu(axApp, targetDir: targetCanonical, preferredMountDir: targetCanonical, allowAdd: false)
         }
         guard let matchedPath = pick.matchedPath else {
             return FolderConnectOutcome(ok: false, mode: "unconnected", mountDir: "", error: "目标目录 \(targetCanonical) 不在已连接父目录菜单中")

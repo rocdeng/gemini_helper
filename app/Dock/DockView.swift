@@ -18,9 +18,7 @@ final class ClaudeDockController: ObservableObject {
     @Published var selectedFolder: String = allTasksFilter {
         didSet {
             if oldValue != selectedFolder {
-                if !isPreparingPool {
-                    clearBanner()
-                }
+                clearBanner()
                 recomputeFilteredTasks()
                 syncSelectedTaskWithFilter()
             }
@@ -30,7 +28,6 @@ final class ClaudeDockController: ObservableObject {
     @Published var tasks: [DockTaskRecord] = []
     @Published var selectedTaskID: String?
     @Published var hoveredTaskID: String?
-    @Published var isPreparingPool = false
     @Published var bannerMessage = ""
     @Published var bannerIsError = false
     @Published var toastMessage = ""
@@ -267,10 +264,9 @@ final class ClaudeDockController: ObservableObject {
     }
 
     private func syncPromptWatcher() {
-        // 常驻监控：有派活任务或 Gemini 在前台时 5 秒一次，其余空闲时 30 秒一次
+        // 常驻监控：仅在有派活任务运行时 5 秒一次，无任务时（即使 Gemini 在前台）降为 30 秒一次
         promptWatchTimer?.invalidate()
-        let geminiFrontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier == GeminiAXDriver.geminiBundleID
-        let interval: TimeInterval = (activeTaskCount > 0 || geminiFrontmost) ? 5.0 : 30.0
+        let interval = DockOrchestrator.promptWatchInterval(activeTaskCount: activeTaskCount)
         promptWatchTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.watchPrompts() }
         }
@@ -376,7 +372,7 @@ final class ClaudeDockController: ObservableObject {
         if let delay = autoDismissSec {
             let work = DispatchWorkItem { [weak self] in
                 Task { @MainActor in
-                    guard let self, !self.isPreparingPool else { return }
+                    guard let self else { return }
                     self.bannerMessage = ""
                 }
             }
@@ -410,26 +406,6 @@ final class ClaudeDockController: ObservableObject {
         toastDismissWorkItem?.cancel()
         toastDismissWorkItem = nil
         toastMessage = ""
-    }
-
-    func preparePool(count: Int = 2) {
-        let target = selectedFolder.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !target.isEmpty else {
-            showBanner("请先在 Gemini「设置 → 任务 → 关联的文件夹」添加至少一个项目目录", isError: true)
-            return
-        }
-        guard !isPreparingPool else { return }
-        isPreparingPool = true
-        showBanner("正在为 \(URL(fileURLWithPath: target).lastPathComponent) 预建 \(count) 个可复用会话…", isError: false)
-        let orch = orchestrator
-        DispatchQueue.global(qos: .userInitiated).async {
-            let outcome = orch.preparePool(dir: target, count: count)
-            Task { @MainActor in
-                self.isPreparingPool = false
-                self.showBanner(outcome.message, isError: !outcome.ok, autoDismissSec: outcome.ok ? 6.0 : nil)
-                self.refreshEnvironment()
-            }
-        }
     }
 
     func stopTask(_ task: DockTaskRecord) {
@@ -477,7 +453,7 @@ final class ClaudeDockController: ObservableObject {
         let endpoint = endpointURL
         let targets = AgentIntegrationTarget.allCases.filter { AgentIntegration.isInstalled($0) }
         guard !targets.isEmpty else {
-            showBanner("未检测到 Claude Code、Kiro CLI 或 Codex", isError: true)
+            showBanner("未检测到 Claude Code、Kiro CLI、Codex 或 Antigravity", isError: true)
             return
         }
         showBanner("正在接入 \(targets.map(\.title).joined(separator: "、"))…", isError: false)
@@ -723,15 +699,6 @@ struct ClaudeDockWorkspaceView: View {
                 }
 
                 GlassActionGroup(spacing: 8) {
-                    Button {
-                        dock.preparePool(count: 1)
-                    } label: {
-                        Label(dock.isPreparingPool ? "建会话中…" : "预建 1 会话", systemImage: "rectangle.stack.badge.plus")
-                            .font(.caption.weight(.medium))
-                    }
-                    .liquidGlassButton(prominent: !dock.isAllTasksSelected && (dock.poolSlots[dock.selectedFolder] ?? 0) == 0 && !dock.connectedFolders.isEmpty)
-                    .disabled(dock.isAllTasksSelected || dock.isPreparingPool || dock.connectedFolders.isEmpty || !dock.isAccessibilityTrusted)
-
                     Menu {
                         Button("一键接入 Claude Code") {
                             dock.installAgent(.claude)
@@ -741,6 +708,9 @@ struct ClaudeDockWorkspaceView: View {
                         }
                         Button("一键接入 Codex") {
                             dock.installAgent(.codex)
+                        }
+                        Button("一键接入 Antigravity（反重力）") {
+                            dock.installAgent(.antigravity)
                         }
                         Button("一键接入全部已安装") {
                             dock.installAllDetectedAgents()
@@ -776,18 +746,16 @@ struct ClaudeDockWorkspaceView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(2)
                     Spacer()
-                    if !dock.isPreparingPool {
-                        Button {
-                            dock.clearBanner()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 18, height: 18)
-                        }
-                        .buttonStyle(.plain)
-                        .help("关闭提示")
+                    Button {
+                        dock.clearBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18, height: 18)
                     }
+                    .buttonStyle(.plain)
+                    .help("关闭提示")
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)

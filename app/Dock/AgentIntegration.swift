@@ -4,12 +4,14 @@ enum AgentIntegrationTarget: String, CaseIterable {
     case claude
     case kiro
     case codex
+    case antigravity
 
     var title: String {
         switch self {
         case .claude: return "Claude Code"
         case .kiro: return "Kiro CLI"
         case .codex: return "Codex"
+        case .antigravity: return "Antigravity（反重力）"
         }
     }
 
@@ -18,6 +20,7 @@ enum AgentIntegrationTarget: String, CaseIterable {
         case .claude: return "claude"
         case .kiro: return "kiro-cli"
         case .codex: return "codex"
+        case .antigravity: return "antigravity"
         }
     }
 }
@@ -63,6 +66,26 @@ enum AgentIntegration {
                 _ = try? run(codex, ["mcp", "remove", serverName])
                 _ = try run(codex, ["mcp", "add", serverName, "--url", endpoint])
                 return "已接入 Codex，并安装 Skill。请重启 Codex 或新开会话。"
+            case .antigravity:
+                try installSkill(skill, to: home(".gemini/config/skills/\(serverName)/SKILL.md"))
+                let configURL = home(".gemini/config/mcp_config.json")
+                try backupIfExists(configURL)
+                var root: [String: Any] = [:]
+                if FileManager.default.fileExists(atPath: configURL.path) {
+                    let data = try Data(contentsOf: configURL)
+                    guard let parsed = try? JSONSerialization.jsonObject(with: data),
+                          let object = parsed as? [String: Any] else {
+                        throw AgentIntegrationError.commandFailed("mcp_config.json 不是有效的 JSON 对象，未修改")
+                    }
+                    root = object
+                }
+                var servers = root["mcpServers"] as? [String: Any] ?? [:]
+                servers[serverName] = ["url": endpoint]
+                root["mcpServers"] = servers
+                try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let output = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+                try output.write(to: configURL, options: .atomic)
+                return "已接入 Antigravity（反重力），并安装 Skill。请重启 Antigravity 或新开会话。"
             }
         } catch let error as AgentIntegrationError {
             switch error {
@@ -77,7 +100,16 @@ enum AgentIntegration {
     }
 
     static func isInstalled(_ target: AgentIntegrationTarget) -> Bool {
-        (try? findExecutable(target.executableName)) != nil
+        if target == .antigravity {
+            let candidates = [
+                "/Applications/Antigravity.app",
+                home("Applications/Antigravity.app").path,
+                home(".gemini/config").path,
+                home(".gemini/antigravity").path,
+            ]
+            return candidates.contains { FileManager.default.fileExists(atPath: $0) }
+        }
+        return (try? findExecutable(target.executableName)) != nil
     }
 
     static func skillContent() throws -> String {

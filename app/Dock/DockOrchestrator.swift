@@ -118,6 +118,8 @@ final class DockOrchestrator: @unchecked Sendable {
     static let appMaxUptimeSec: TimeInterval = 72000.0
     static let appRestartCooldownSec: TimeInterval = 1800.0
     static let maybeSentCooldownSec: TimeInterval = 120.0
+    static let followupBusyWaitSec: TimeInterval = 60.0
+    static let followupBusyPollSec: TimeInterval = 3.0
 
     let driver: GeminiAXDriver
     let lockedUse: LockedUseManager
@@ -346,6 +348,16 @@ final class DockOrchestrator: @unchecked Sendable {
     /// MAYBE_SENT 防重发判定：只有明确未发送（maybeSent == false）时才允许 code == 14 换会话重派。
     static func shouldRetryDispatchWithNewConv(code: Int, maybeSent: Bool, attempt: Int) -> Bool {
         code == 14 && !maybeSent && attempt == 0
+    }
+
+    /// 追问发送时若会话仍在收尾（inProgress 且未发送），允许等待空闲后重试。
+    static func shouldWaitForFollowupSend(_ res: AXDriverResult) -> Bool {
+        res.ok && !res.continued && res.inProgress && !res.maybeSent
+    }
+
+    /// 常驻确认框监控扫描间隔：有派活任务运行时 5 秒，无任务时（含 Gemini 在前台）30 秒。
+    static func promptWatchInterval(activeTaskCount: Int) -> TimeInterval {
+        activeTaskCount > 0 ? 5.0 : 30.0
     }
 
     /// 自动重启前草稿与前台保护判定：返回跳过原因，返回 nil 表示允许重启。
@@ -693,16 +705,8 @@ final class DockOrchestrator: @unchecked Sendable {
         _ = lockedUse.ensureUnlockedIfNeeded()
         _ = reconcilePoolWithSidebar(openSidebar: true)
         let resolved = driver.resolveMount(targetDir: dir)
-        guard !resolved.mountDir.isEmpty else {
-            return DockPreparePoolOutcome(
-                ok: false,
-                mountDir: "",
-                createdConvIDs: [],
-                totalSlots: 0,
-                message: "目录 \(dir) 尚未在 Gemini「设置 → 任务 → 关联的文件夹」中授权，请先在 Gemini.app 添加后再预建会话。"
-            )
-        }
-        let mountDir = resolved.mountDir
+        // 未连接时允许继续：preparePoolSlot 会通过纯 AX 的「添加新文件夹…」自动授权
+        let mountDir = resolved.mountDir.isEmpty ? GeminiAXDriver.canonicalPath(dir) : resolved.mountDir
         var created: [String] = []
         var lastError = ""
         PrivateStorage.logMCP(component: "dock", message: "开始预建会话 mount=\(mountDir) count=\(safeCount)", stateDir: logDir)
@@ -815,10 +819,8 @@ final class DockOrchestrator: @unchecked Sendable {
             return (false, "", "brief 超过 1MB 限制")
         }
         let resolvedMount = driver.resolveMount(targetDir: canonDir, idleSlotMounts: idleSlotMounts())
-        guard !resolvedMount.mountDir.isEmpty else {
-            return (false, "", "目录 \(canonDir) 未在 Gemini 已连接文件夹中，请先在 Gemini 添加并预建会话")
-        }
-        let mountDir = resolvedMount.mountDir
+        // 未连接目录先按自身目录记录，真正派发时会自动通过纯 AX 添加并授权
+        let mountDir = resolvedMount.mountDir.isEmpty ? canonDir : resolvedMount.mountDir
 
         let taskID = Self.generateTaskID()
         let taskDir = URL(fileURLWithPath: canonDir, isDirectory: true)
@@ -990,21 +992,12 @@ final class DockOrchestrator: @unchecked Sendable {
             mountDir = preMount
         } else {
             let resolvedMount = driver.resolveMount(targetDir: canonDir, idleSlotMounts: idleSlotMounts())
-            guard !resolvedMount.mountDir.isEmpty else {
-                let msg = "目录 \(canonDir) 未在 Gemini 已连接文件夹中。请先在 Gemini「设置 → 任务 → 关联的文件夹」添加父目录，再在 Gemini Helper「Agent 派活」页预建会话。"
-                failExistingTaskIfNeeded(taskID: existingTaskID, code: 13, message: msg)
-                return makeErrorOutcome(
-                    code: 13,
-                    taskID: existingTaskID ?? "",
-                    convID: "",
-                    dir: canonDir,
-                    mountDir: "",
-                    resultPath: existingRecord?.resultPath ?? "",
-                    message: msg,
-                    started: started
-                )
+            if !resolvedMount.mountDir.isEmpty {
+                mountDir = resolvedMount.mountDir
+            } else {
+                // 未连接目录：后续 ensureIdleSession -> preparePoolSlot 会自动通过纯 AX 添加并授权该文件夹
+                mountDir = canonDir
             }
-            mountDir = resolvedMount.mountDir
         }
         // 派发前先对账，清理用户已删除的旧会话，避免把陈旧记录当成可用会话
         _ = lockedUse.ensureUnlockedIfNeeded()
@@ -1249,7 +1242,7 @@ final class DockOrchestrator: @unchecked Sendable {
             }
         }
 
-        let sendRes = axLock.withLock(highPriority: true) {
+        var sendRes = axLock.withLock(highPriority: true) {
             let reservation = reserveConv(mountDir: prev.mountDir, convID: prev.convID, taskID: newTaskID)
             reservationAcquired = reservation.acquired
             guard reservation.acquired else {
@@ -1271,6 +1264,39 @@ final class DockOrchestrator: @unchecked Sendable {
             PrivateStorage.logMCP(component: "dock", message: "WARN 追问被互斥拦截 task=\(newTaskID) conv=\(prev.convID) holder=\(holder)", stateDir: logDir)
             return makeErrorOutcome(code: 13, taskID: newTaskID, convID: prev.convID, dir: prev.dir, mountDir: prev.mountDir, resultPath: resultURL.path, message: errMsg, started: started)
         }
+
+        // 若原会话刚写完 DONE 还在收尾聊天回复，保留槽位并最多等待 60 秒待其空闲后再发
+        var waitedForBusy = false
+        if Self.shouldWaitForFollowupSend(sendRes) {
+            let waitStart = Date()
+            let waitDeadline = waitStart.addingTimeInterval(Self.followupBusyWaitSec)
+            waitedForBusy = true
+            record.message = "原会话仍在收尾中，等待空闲后发送追问…"
+            record.updatedAt = waitStart.timeIntervalSince1970
+            upsertTask(record)
+            PrivateStorage.logMCP(component: "dock", message: "追问目标会话仍在进行中，最多等待 \(Int(Self.followupBusyWaitSec)) 秒 task=\(newTaskID) conv=\(prev.convID)", stateDir: logDir)
+
+            while Self.shouldWaitForFollowupSend(sendRes) && Date() < waitDeadline {
+                if isCancelled(newTaskID) {
+                    failExistingTaskIfNeeded(taskID: newTaskID, code: 130, message: "任务已被用户停止", status: "stopped")
+                    return makeErrorOutcome(code: 130, taskID: newTaskID, convID: prev.convID, dir: prev.dir, mountDir: prev.mountDir, resultPath: resultURL.path, message: "任务已被用户停止", started: started)
+                }
+                let sleepSec = min(Self.followupBusyPollSec, max(0.1, waitDeadline.timeIntervalSinceNow))
+                Thread.sleep(forTimeInterval: sleepSec)
+                if isCancelled(newTaskID) {
+                    failExistingTaskIfNeeded(taskID: newTaskID, code: 130, message: "任务已被用户停止", status: "stopped")
+                    return makeErrorOutcome(code: 130, taskID: newTaskID, convID: prev.convID, dir: prev.dir, mountDir: prev.mountDir, resultPath: resultURL.path, message: "任务已被用户停止", started: started)
+                }
+                sendRes = axLock.withLock(highPriority: true) {
+                    driver.continueConv(convID: prev.convID, mountDir: prev.mountDir, prompt: prompt)
+                }
+            }
+            if sendRes.ok && sendRes.continued {
+                let waitedSec = Int(Date().timeIntervalSince(waitStart))
+                PrivateStorage.logMCP(component: "dock", message: "追问等待 \(waitedSec)s 后会话空闲，已发出 task=\(newTaskID) conv=\(prev.convID)", stateDir: logDir)
+            }
+        }
+
         guard sendRes.ok && sendRes.continued else {
             if sendRes.maybeSent {
                 keepMaybeSentCooldown = true
@@ -1278,7 +1304,10 @@ final class DockOrchestrator: @unchecked Sendable {
                 PrivateStorage.logMCP(component: "dock", message: "WARN MAYBE_SENT followup task=\(newTaskID) conv=\(prev.convID) 短暂保护槽位", stateDir: logDir)
             }
             let errCode = sendRes.ok ? 18 : sendRes.code
-            let errMsg = sendRes.error.isEmpty ? sendRes.message : sendRes.error
+            let baseErrMsg = sendRes.error.isEmpty ? sendRes.message : sendRes.error
+            let errMsg = (waitedForBusy && Self.shouldWaitForFollowupSend(sendRes))
+                ? "等待 \(Int(Self.followupBusyWaitSec)) 秒后会话仍在进行中：\(baseErrMsg)"
+                : baseErrMsg
             let now = Date().timeIntervalSince1970
             record.status = "error"
             record.exitCode = errCode

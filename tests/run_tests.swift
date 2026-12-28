@@ -691,6 +691,31 @@ struct TestRunner {
             expect(!FileCommandChannel.isValidID("../x"), "path-like id rejected")
         }
 
+        runTest("Followup busy-wait & prompt watcher interval policy") {
+            let busySidebar = AXDriverResult(ok: true, code: 0, message: "会话仍在进行中，跳过续跑", convFound: true, inProgress: true, sidebarBusy: true, continued: false)
+            expect(DockOrchestrator.shouldWaitForFollowupSend(busySidebar), "sidebar busy should trigger followup wait")
+
+            let busyStopBtn = AXDriverResult(ok: true, code: 0, message: "正文检测到 stop_button，会话仍在进行中", convFound: true, inProgress: true, hasStopButton: true, continued: false)
+            expect(DockOrchestrator.shouldWaitForFollowupSend(busyStopBtn), "stop_button busy should trigger followup wait")
+
+            let sentOk = AXDriverResult(ok: true, code: 0, message: "已发送", convFound: true, inProgress: true, continued: true)
+            expect(!DockOrchestrator.shouldWaitForFollowupSend(sentOk), "already continued must not wait")
+
+            let failedErr = AXDriverResult(ok: false, code: 14, error: "发送失败", inProgress: true, continued: false)
+            expect(!DockOrchestrator.shouldWaitForFollowupSend(failedErr), "error result must not wait")
+
+            let maybeSentRes = AXDriverResult(ok: true, code: 0, message: "疑似已发", inProgress: true, continued: false, maybeSent: true)
+            expect(!DockOrchestrator.shouldWaitForFollowupSend(maybeSentRes), "maybeSent must never retry/wait")
+
+            let needsAttn = AXDriverResult(ok: true, code: 0, message: "需要注意", convFound: true, inProgress: false, needsAttention: true, continued: false)
+            expect(!DockOrchestrator.shouldWaitForFollowupSend(needsAttn), "needsAttention without inProgress must not wait")
+
+            expect(DockOrchestrator.followupBusyWaitSec == 60.0, "followup busy wait cap should be 60s")
+            expect(DockOrchestrator.promptWatchInterval(activeTaskCount: 0) == 30.0, "idle prompt watcher interval should be 30s")
+            expect(DockOrchestrator.promptWatchInterval(activeTaskCount: 1) == 5.0, "active prompt watcher interval should be 5s")
+            expect(DockOrchestrator.promptWatchInterval(activeTaskCount: 3) == 5.0, "multiple active tasks prompt watcher interval should be 5s")
+        }
+
         print("\nSummary: \(passedTests) passed, \(failedTests) failed")
         exit(failedTests == 0 ? 0 : 1)
     }
