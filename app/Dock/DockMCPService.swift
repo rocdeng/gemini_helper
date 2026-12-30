@@ -9,12 +9,12 @@ final class DockMCPService: @unchecked Sendable {
     static let toolsSchema: [[String: Any]] = [
         [
             "name": "dispatch",
-            "description": "向本机 Gemini.app 派发后台任务（零弹窗复用已预建的会话）。默认同步等待 result.md 写入 DONE 后返回结果；设 wait=false 可立即返回 task_id，避免长任务超时，之后用 wait_for_task 阻塞等待结果（不要只查一次 status 就结束）。任务书应原样转发用户的要求，不要改写、扩写、重新组织语言或添加用户未要求的约束；只写目标、范围和边界。处理已有审查结果时直接说'按审查结果修复'即可。",
+            "description": "向本机 Gemini.app 派发后台任务（复用空闲会话，没有时自动新建）。默认同步等待 result.md 写入 DONE 后返回结果；长任务设 wait=false 立即返回 task_id，之后用 wait_for_task 等待结果。brief 应忠实传达用户要求或引用已落盘的方案/审查文件路径，不要擅自扩写或添加用户未要求的约束。处理已有审查结果时，若是新会话请提供已落盘的审查文件路径或必要问题清单，不要只丢一句没有上下文的“按审查结果修复”。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "dir": ["type": "string", "description": "项目目录绝对路径（须在 Gemini 已关联文件夹下）"],
-                    "brief": ["type": "string", "description": "完整、自包含的任务书 Markdown 文本"],
+                    "dir": ["type": "string", "description": "项目目录绝对路径（已关联目录、子目录或可自动授权的本地目录）"],
+                    "brief": ["type": "string", "description": "任务说明文本（用户原话，或引用已落盘的方案/审查文件路径）"],
                     "timeout_min": ["type": "number", "description": "基础超时分钟数，默认 15，最大 240"],
                     "wait": ["type": "boolean", "description": "是否同步等待完成，默认 true；设为 false 时立即返回 task_id，之后用 wait_for_task 阻塞等待结果"],
                 ],
@@ -24,12 +24,12 @@ final class DockMCPService: @unchecked Sendable {
         ],
         [
             "name": "followup",
-            "description": "在已有任务的原 Gemini.app 会话中继续追问，沿用上下文并返回新写入的结果文件。追问内容同样只写目标、范围和边界，不要自行补充实现方案或升级问题等级。设 wait=false 可立即返回 task_id，之后用 wait_for_task 阻塞等待结果。",
+            "description": "在已有任务的原 Gemini.app 会话中继续追问，沿用上下文并返回新写入的结果文件。追问内容应简洁明确，不要擅自补充用户未要求的实现方案或升级问题等级。长任务设 wait=false，再用 wait_for_task 等待结果。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "task_id": ["type": "string", "description": "上一次 dispatch 或 followup 返回的 task_id"],
-                    "brief": ["type": "string", "description": "本次追问的说明文本"],
+                    "brief": ["type": "string", "description": "本次追问说明文本（简洁明确，不要自行补充用户未要求的实现方案或升级问题等级）"],
                     "timeout_min": ["type": "number", "description": "基础超时分钟数，默认 15，最大 240"],
                     "wait": ["type": "boolean", "description": "是否同步等待完成，默认 true；设为 false 时立即返回 task_id，之后用 wait_for_task 阻塞等待结果"],
                 ],
