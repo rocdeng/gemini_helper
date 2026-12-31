@@ -9,14 +9,14 @@
 ```bash
 python3 tools/local_command_mcp.py \
   --root "$HOME/Projects" \
-  --root "$HOME/Documents/Coding" \
+  --root "$HOME/Work" \
   --http 18766
 ```
 
 Gemini 本地 MCP 桥接命令：
 
 ```bash
-/usr/bin/python3 /Users/dengpeng/Documents/Coding/gemini_helper/tools/local_command_bridge.py
+python3 tools/local_command_bridge.py
 ```
 
 本目录的测试：

@@ -129,6 +129,11 @@ final class ClaudeDockController: ObservableObject {
                 }
             }
         }
+        self.orchestrator.lockedUse.onBiometricLockoutDetected = { [weak self] in
+            Task { @MainActor in
+                self?.showToast("Touch ID 已暂时锁定：请先输入一次密码解锁，之后指纹解锁会恢复。", isError: false, autoDismissSec: 10)
+            }
+        }
         syncPromptWatcher()
     }
 
@@ -453,7 +458,7 @@ final class ClaudeDockController: ObservableObject {
         let endpoint = endpointURL
         let targets = AgentIntegrationTarget.allCases.filter { AgentIntegration.isInstalled($0) }
         guard !targets.isEmpty else {
-            showBanner("未检测到 Claude Code、Kiro CLI、Codex 或 Antigravity", isError: true)
+            showBanner("未检测到 Claude Code、Kiro CLI、Codex、Antigravity 或 Alma", isError: true)
             return
         }
         showBanner("正在接入 \(targets.map(\.title).joined(separator: "、"))…", isError: false)
@@ -711,6 +716,9 @@ struct ClaudeDockWorkspaceView: View {
                         }
                         Button("一键接入 Antigravity（反重力）") {
                             dock.installAgent(.antigravity)
+                        }
+                        Button("一键接入 Alma") {
+                            dock.installAgent(.alma)
                         }
                         Button("一键接入全部已安装") {
                             dock.installAllDetectedAgents()

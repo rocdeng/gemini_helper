@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 
 /// Pure-Swift Streamable HTTP MCP server for external agent → Gemini.app (127.0.0.1:18767/mcp).
-/// Strictly isolated from CommandMCPService (127.0.0.1:18766/mcp) and exposes ONLY dispatch / followup / status.
+/// Strictly isolated from CommandMCPService (127.0.0.1:18766/mcp) and exposes dispatch / dispatch_new / followup / status / wait_for_task.
 final class DockMCPService: @unchecked Sendable {
     static let defaultPort: UInt16 = 18767
 
@@ -10,6 +10,21 @@ final class DockMCPService: @unchecked Sendable {
         [
             "name": "dispatch",
             "description": "向本机 Gemini.app 派发后台任务（复用空闲会话，没有时自动新建）。默认同步等待 result.md 写入 DONE 后返回结果；长任务设 wait=false 立即返回 task_id，之后用 wait_for_task 等待结果。brief 应忠实传达用户要求或引用已落盘的方案/审查文件路径，不要擅自扩写或添加用户未要求的约束。处理已有审查结果时，若是新会话请提供已落盘的审查文件路径或必要问题清单，不要只丢一句没有上下文的“按审查结果修复”。",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "dir": ["type": "string", "description": "项目目录绝对路径（已关联目录、子目录或可自动授权的本地目录）"],
+                    "brief": ["type": "string", "description": "任务说明文本（用户原话，或引用已落盘的方案/审查文件路径）"],
+                    "timeout_min": ["type": "number", "description": "基础超时分钟数，默认 15，最大 240"],
+                    "wait": ["type": "boolean", "description": "是否同步等待完成，默认 true；设为 false 时立即返回 task_id，之后用 wait_for_task 阻塞等待结果"],
+                ],
+                "required": ["dir", "brief"],
+            ],
+            "annotations": ["readOnlyHint": false, "destructiveHint": false],
+        ],
+        [
+            "name": "dispatch_new",
+            "description": "强制新开一个 Gemini 会话并在该新会话中派发后台任务（不复用已有会话）。当用户要求“新开一个会话 / 新开窗口 / 新开一个对话 / 开新会话”等时使用。参数与 dispatch 相同；默认同步等待 result.md 写入 DONE 后返回结果，长任务设 wait=false 立即返回 task_id，之后用 wait_for_task 等待结果。",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -170,6 +185,8 @@ final class DockMCPService: @unchecked Sendable {
         switch name {
         case "dispatch":
             return ["jsonrpc": "2.0", "id": reqID, "result": handleDispatch(args)]
+        case "dispatch_new":
+            return ["jsonrpc": "2.0", "id": reqID, "result": handleDispatch(args, forceNewConv: true)]
         case "followup":
             return ["jsonrpc": "2.0", "id": reqID, "result": handleFollowup(args)]
         case "status":
@@ -181,14 +198,14 @@ final class DockMCPService: @unchecked Sendable {
         }
     }
 
-    private func handleDispatch(_ args: [String: Any]) -> [String: Any] {
+    private func handleDispatch(_ args: [String: Any], forceNewConv: Bool = false) -> [String: Any] {
         let dir = args["dir"] as? String ?? ""
         let brief = args["brief"] as? String ?? ""
         let timeoutMin = (args["timeout_min"] as? NSNumber)?.doubleValue ?? DockOrchestrator.defaultTimeoutMin
         let shouldWait = (args["wait"] as? NSNumber)?.boolValue ?? true
 
         if shouldWait {
-            let outcome = orchestrator.dispatch(dir: dir, brief: brief, timeoutMin: timeoutMin, allowFolderMenu: false)
+            let outcome = orchestrator.dispatch(dir: dir, brief: brief, timeoutMin: timeoutMin, allowFolderMenu: forceNewConv, forceNewConv: forceNewConv)
             return formatOutcome(outcome)
         }
 
@@ -199,7 +216,7 @@ final class DockMCPService: @unchecked Sendable {
         }
         let taskID = prepared.taskID
         DispatchQueue.global(qos: .userInitiated).async {
-            _ = self.orchestrator.dispatch(dir: dir, brief: brief, timeoutMin: timeoutMin, allowFolderMenu: false, existingTaskID: taskID)
+            _ = self.orchestrator.dispatch(dir: dir, brief: brief, timeoutMin: timeoutMin, allowFolderMenu: forceNewConv, existingTaskID: taskID, forceNewConv: forceNewConv)
         }
         // 直接返回刚创建的任务记录。
         if let rec = orchestrator.task(byID: taskID) {

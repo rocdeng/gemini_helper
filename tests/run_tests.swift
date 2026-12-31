@@ -201,32 +201,32 @@ struct TestRunner {
 
             expect(!GeminiAXDriver.isAllowedMountRoot("/"), "root / rejected")
             expect(!GeminiAXDriver.isAllowedMountRoot("/Users"), "/Users rejected")
-            expect(GeminiAXDriver.isAllowedMountRoot("/Users/alice/Coding"), "normal dir allowed")
+            expect(GeminiAXDriver.isAllowedMountRoot("/Users/example/Projects"), "normal dir allowed")
 
             let best = GeminiAXDriver.findBestConnectedRoot(
-                targetCanonical: "/Users/alice/Coding/myproj/sub",
-                roots: ["/Users/alice/Coding", "/Users/alice/Coding/myproj"]
+                targetCanonical: "/Users/example/Projects/myproj/sub",
+                roots: ["/Users/example/Projects", "/Users/example/Projects/myproj"]
             )
-            expect(best == "/Users/alice/Coding/myproj", "longest prefix root wins")
+            expect(best == "/Users/example/Projects/myproj", "longest prefix root wins")
 
-            let both = ["/Users/alice/Coding/ID7", "/Users/alice/Coding/ID7/app"]
-            let target = "/Users/alice/Coding/ID7/app"
+            let both = ["/Users/example/Projects/DemoProject", "/Users/example/Projects/DemoProject/app"]
+            let target = "/Users/example/Projects/DemoProject/app"
             expect(
                 GeminiAXDriver.findBestMountRoot(
-                    targetCanonical: target, roots: both, idleSlotMounts: ["/Users/alice/Coding/ID7"]
-                ) == "/Users/alice/Coding/ID7",
+                    targetCanonical: target, roots: both, idleSlotMounts: ["/Users/example/Projects/DemoProject"]
+                ) == "/Users/example/Projects/DemoProject",
                 "mount with idle slots wins over longer prefix"
             )
             expect(
                 GeminiAXDriver.findBestMountRoot(
                     targetCanonical: target, roots: both, idleSlotMounts: []
-                ) == "/Users/alice/Coding/ID7/app",
+                ) == "/Users/example/Projects/DemoProject/app",
                 "falls back to longest prefix when no mount has slots"
             )
             expect(
                 GeminiAXDriver.findBestMountRoot(
-                    targetCanonical: target, roots: both, idleSlotMounts: ["/Users/alice/Other"]
-                ) == "/Users/alice/Coding/ID7/app",
+                    targetCanonical: target, roots: both, idleSlotMounts: ["/Users/example/Other"]
+                ) == "/Users/example/Projects/DemoProject/app",
                 "idle slots on an unrelated mount are ignored"
             )
 
@@ -298,10 +298,10 @@ struct TestRunner {
             expect(allGone.removed == 2, "removes all slots when none exist")
             expect(allGone.store.mounts["/proj"] == nil, "drops empty mount entry")
 
-            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: []) == "[GH] ID7", "first title")
-            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: ["[GH] ID7"]) == "[GH] ID7 #2", "second title")
-            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: ["[GH] ID7", "[GH] ID7 #2"]) == "[GH] ID7 #3", "third title")
-            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/ID7", existingTitles: ["[GH] ID7", "[GH] ID7 #3"]) == "[GH] ID7 #2", "fills gap")
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/DemoProject", existingTitles: []) == "[GH] DemoProject", "first title")
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/DemoProject", existingTitles: ["[GH] DemoProject"]) == "[GH] DemoProject #2", "second title")
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/DemoProject", existingTitles: ["[GH] DemoProject", "[GH] DemoProject #2"]) == "[GH] DemoProject #3", "third title")
+            expect(DockOrchestrator.nextSessionTitle(mountDir: "/x/DemoProject", existingTitles: ["[GH] DemoProject", "[GH] DemoProject #3"]) == "[GH] DemoProject #2", "fills gap")
         }
 
         runTest("DockMCPService JSON-RPC tool isolation (dispatch / followup / status ONLY)") {
@@ -313,7 +313,7 @@ struct TestRunner {
             let listResp = svc.handleJSONRPC(["jsonrpc": "2.0", "id": 1, "method": "tools/list"])
             let tools = ((listResp?["result"] as? [String: Any])?["tools"] as? [[String: Any]]) ?? []
             let names = tools.compactMap { $0["name"] as? String }
-            expect(names == ["dispatch", "followup", "status", "wait_for_task"], "dock channel must expose dispatch/followup/status/wait_for_task, got \(names)")
+            expect(names == ["dispatch", "dispatch_new", "followup", "status", "wait_for_task"], "dock channel must expose dispatch/dispatch_new/followup/status/wait_for_task, got \(names)")
 
             let rejectResp = svc.handleJSONRPC([
                 "jsonrpc": "2.0", "id": 2, "method": "tools/call",
@@ -714,6 +714,24 @@ struct TestRunner {
             expect(DockOrchestrator.promptWatchInterval(activeTaskCount: 0) == 30.0, "idle prompt watcher interval should be 30s")
             expect(DockOrchestrator.promptWatchInterval(activeTaskCount: 1) == 5.0, "active prompt watcher interval should be 5s")
             expect(DockOrchestrator.promptWatchInterval(activeTaskCount: 3) == 5.0, "multiple active tasks prompt watcher interval should be 5s")
+        }
+
+        runTest("AgentIntegration Alma onboarding & MCP config merge") {
+            expect(AgentIntegrationTarget.allCases.contains(.alma), "Alma target registered")
+            expect(AgentIntegrationTarget.alma.title == "Alma", "Alma title")
+
+            let existing: [String: Any] = [
+                "mcpServers": ["computer-use": ["command": "/Applications/Alma.app/x", "args": ["y"]]],
+                "other": true,
+            ]
+            let merged = AgentIntegration.mergingRemoteMCPServer(existing, name: "gemini-app", url: "http://127.0.0.1:18767/mcp")
+            let servers = merged["mcpServers"] as? [String: Any]
+            expect((servers?["computer-use"] as? [String: Any])?["command"] as? String == "/Applications/Alma.app/x", "existing MCP server preserved")
+            expect((servers?["gemini-app"] as? [String: Any])?["url"] as? String == "http://127.0.0.1:18767/mcp", "gemini-app url written")
+            expect(merged["other"] as? Bool == true, "unrelated root keys preserved")
+
+            let empty = AgentIntegration.mergingRemoteMCPServer([:], name: "gemini-app", url: "u")
+            expect((empty["mcpServers"] as? [String: Any])?["gemini-app"] != nil, "creates mcpServers when missing")
         }
 
         print("\nSummary: \(passedTests) passed, \(failedTests) failed")

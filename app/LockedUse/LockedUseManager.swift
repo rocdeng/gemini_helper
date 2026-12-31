@@ -4,6 +4,7 @@ import CoreGraphics
 import Darwin
 import Foundation
 import IOKit.pwr_mgt
+import LocalAuthentication
 import Security
 
 /// 锁屏自动解锁派活（Codex Computer Use 风格）：
@@ -42,11 +43,14 @@ final class LockedUseManager: @unchecked Sendable {
     private var lastPluginAllowAt: TimeInterval = 0
     private var autoUnlockBlockedUntil: TimeInterval = 0
     private var failedAttemptTimestamps: [TimeInterval] = []
+    private var reportedBiometricLockout = false
 
     /// 返回当前是否存在运行中的派活任务（由 DockOrchestrator 注入）。
     var hasRunningTasks: (() -> Bool)?
     /// 完全辅助功能权限状态变化回调（主线程派发）。
     var onAccessibilityStateChanged: ((Bool) -> Void)?
+    /// 重新锁定后发现 Touch ID 进入 passcode lockout 时回调（主线程派发）。
+    var onBiometricLockoutDetected: (() -> Void)?
 
     init(stateDir: URL = PrivateStorage.defaultStateDir) {
         self.stateDir = stateDir
@@ -418,6 +422,7 @@ final class LockedUseManager: @unchecked Sendable {
                 self.log("创建授权 socket 失败 errno=\(errno)")
                 return
             }
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
             var addr = sockaddr_un()
             addr.sun_family = sa_family_t(AF_UNIX)
             let pathBytes = Array(Self.socketPath.utf8)
@@ -470,6 +475,7 @@ final class LockedUseManager: @unchecked Sendable {
                 }
             }
             if cfd < 0 { break }
+            _ = fcntl(cfd, F_SETFD, FD_CLOEXEC)
             handleClient(cfd)
         }
     }
@@ -652,6 +658,29 @@ final class LockedUseManager: @unchecked Sendable {
                 Self.lockScreen()
             }
             log("已重新锁定（\(reason)）")
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                self?.checkBiometricLockoutAfterRelock()
+            }
+        }
+    }
+
+    /// 自动解锁绕过真实凭据后 keybag 仍为锁定状态；若此后触发了 Touch ID 匹配事件，
+    /// biometrickitd 可能将指纹置为 passcode lockout（需输入一次密码恢复）。这里只做检测和提示。
+    private func checkBiometricLockoutAfterRelock() {
+        let context = LAContext()
+        var error: NSError?
+        let canUse = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        guard !canUse, let err = error,
+              err.domain == LAError.errorDomain,
+              err.code == LAError.Code.biometryLockout.rawValue else { return }
+        log("检测到 Touch ID 进入 passcode lockout（需输入一次密码解锁恢复）")
+        stateLock.lock()
+        let shouldReport = !reportedBiometricLockout
+        reportedBiometricLockout = true
+        stateLock.unlock()
+        guard shouldReport else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.onBiometricLockoutDetected?()
         }
     }
 
@@ -685,6 +714,7 @@ final class LockedUseManager: @unchecked Sendable {
         if suppressed && !locked {
             stateLock.lock()
             suppressedUntilManualUnlock = false
+            reportedBiometricLockout = false
             autoUnlockBlockedUntil = max(autoUnlockBlockedUntil, Date().timeIntervalSince1970 + 60.0)
             stateLock.unlock()
             log("检测到手动解锁，恢复自动解锁能力（冷却 60 秒）")
@@ -764,7 +794,7 @@ private final class LockedUseOverlayView: NSView {
         NSColor.black.setFill()
         dirtyRect.fill()
         let title = "Gemini Helper 正在使用你的 Mac"
-        let subtitle = "按任意键或点击以重新锁定"
+        let subtitle = "请勿触碰触控 ID 指纹键；按任意键或点击可立即重新锁定"
         let titleAttrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: 28, weight: .semibold),
             .foregroundColor: NSColor(white: 0.5, alpha: 1),

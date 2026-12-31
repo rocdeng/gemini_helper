@@ -5,6 +5,7 @@ enum AgentIntegrationTarget: String, CaseIterable {
     case kiro
     case codex
     case antigravity
+    case alma
 
     var title: String {
         switch self {
@@ -12,6 +13,7 @@ enum AgentIntegrationTarget: String, CaseIterable {
         case .kiro: return "Kiro CLI"
         case .codex: return "Codex"
         case .antigravity: return "Antigravity（反重力）"
+        case .alma: return "Alma"
         }
     }
 
@@ -21,6 +23,7 @@ enum AgentIntegrationTarget: String, CaseIterable {
         case .kiro: return "kiro-cli"
         case .codex: return "codex"
         case .antigravity: return "antigravity"
+        case .alma: return "alma"
         }
     }
 }
@@ -79,13 +82,32 @@ enum AgentIntegration {
                     }
                     root = object
                 }
-                var servers = root["mcpServers"] as? [String: Any] ?? [:]
-                servers[serverName] = ["url": endpoint]
-                root["mcpServers"] = servers
+                root = Self.mergingRemoteMCPServer(root, name: serverName, url: endpoint)
                 try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                 let output = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
                 try output.write(to: configURL, options: .atomic)
                 return "已接入 Antigravity（反重力），并安装 Skill。请重启 Antigravity 或新开会话。"
+            case .alma:
+                try installSkill(skill, to: home(".config/alma/skills/\(serverName)/SKILL.md"))
+                let configURL = home(".config/alma/mcp.json")
+                try backupIfExists(configURL)
+                var root: [String: Any] = [:]
+                if FileManager.default.fileExists(atPath: configURL.path) {
+                    let data = try Data(contentsOf: configURL)
+                    guard let parsed = try? JSONSerialization.jsonObject(with: data),
+                          let object = parsed as? [String: Any] else {
+                        throw AgentIntegrationError.commandFailed("mcp.json 不是有效的 JSON 对象，未修改")
+                    }
+                    root = object
+                }
+                root = Self.mergingRemoteMCPServer(root, name: serverName, url: endpoint)
+                try FileManager.default.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let output = try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+                try output.write(to: configURL, options: .atomic)
+                if notifyAlmaReload() {
+                    return "已接入 Alma，并安装 Skill。请新开一个 Alma 会话。"
+                }
+                return "已接入 Alma，并安装 Skill。请重启 Alma 或新开会话。"
             }
         } catch let error as AgentIntegrationError {
             switch error {
@@ -99,6 +121,15 @@ enum AgentIntegration {
         }
     }
 
+    /// 合并 MCP 配置：保留其他服务器与字段，仅写入/更新指定服务器的远程 URL。
+    static func mergingRemoteMCPServer(_ root: [String: Any], name: String, url: String) -> [String: Any] {
+        var merged = root
+        var servers = merged["mcpServers"] as? [String: Any] ?? [:]
+        servers[name] = ["url": url]
+        merged["mcpServers"] = servers
+        return merged
+    }
+
     static func isInstalled(_ target: AgentIntegrationTarget) -> Bool {
         if target == .antigravity {
             let candidates = [
@@ -109,7 +140,49 @@ enum AgentIntegration {
             ]
             return candidates.contains { FileManager.default.fileExists(atPath: $0) }
         }
+        if target == .alma {
+            let candidates = [
+                "/Applications/Alma.app",
+                home("Applications/Alma.app").path,
+                home(".config/alma").path,
+                home(".local/bin/alma").path,
+            ]
+            return candidates.contains { FileManager.default.fileExists(atPath: $0) }
+        }
         return (try? findExecutable(target.executableName)) != nil
+    }
+
+    /// 通知正在运行的 Alma 重新加载 MCP 配置与 Skill，避免必须重启 App。Alma 未运行时返回 false。
+    private static func notifyAlmaReload() -> Bool {
+        let base = ProcessInfo.processInfo.environment["ALMA_API_URL"] ?? "http://localhost:23001"
+        guard let baseURL = URL(string: base) else { return false }
+        let mcpOK = postAlmaJSON(baseURL.appendingPathComponent("api/mcp-client/refresh"))
+        _ = postAlmaJSON(baseURL.appendingPathComponent("api/skills/refresh"))
+        return mcpOK
+    }
+
+    private static func postAlmaJSON(_ url: URL, timeout: TimeInterval = 3) -> Bool {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = timeout
+        config.timeoutIntervalForResource = timeout
+        let session = URLSession(configuration: config)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{}".utf8)
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        let task = session.dataTask(with: req) { _, response, error in
+            if error == nil, let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) {
+                ok = true
+            }
+            sem.signal()
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + timeout + 1)
+        session.finishTasksAndInvalidate()
+        return ok
     }
 
     static func skillContent() throws -> String {

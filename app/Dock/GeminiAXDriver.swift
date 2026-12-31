@@ -829,7 +829,8 @@ final class GeminiAXDriver: @unchecked Sendable {
         preferredConvIds: [String],
         excludedConvIds: Set<String>,
         allowFolderMenu: Bool,
-        skipPostWait: Bool = true
+        skipPostWait: Bool = true,
+        forceNewConv: Bool = false
     ) -> AXDriverResult {
         guard AXIsProcessTrusted() else {
             return AXDriverResult(ok: false, code: 10, error: "缺少 macOS 辅助功能权限，请先在系统设置中勾选 Gemini Helper。")
@@ -871,16 +872,21 @@ final class GeminiAXDriver: @unchecked Sendable {
         var dispatchMode = "reuse"
         var folderMode = (resolvedMount == absDir) ? "exact" : "parent"
 
-        let reuse = selectReusableMountedConversation(
-            axApp,
-            mountCanonical: resolvedMount,
-            preferredConvIds: preferredConvIds,
-            excludedConvIds: excludedConvIds
-        )
+        let reuse: ReuseSelectionOutcome
+        if forceNewConv {
+            reuse = ReuseSelectionOutcome(ok: false, convId: nil, skippedBusyCount: 0, error: nil)
+        } else {
+            reuse = selectReusableMountedConversation(
+                axApp,
+                mountCanonical: resolvedMount,
+                preferredConvIds: preferredConvIds,
+                excludedConvIds: excludedConvIds
+            )
+        }
         if reuse.ok, let cid = reuse.convId {
             selectedConvId = cid
             dispatchMode = "reuse"
-        } else if allowFolderMenu {
+        } else if allowFolderMenu || forceNewConv {
             let beforeIds = Set(listSidebarConversations(mw).map(\.id))
             let snapshot = captureDesktopSnapshot(app: app, axApp: axApp, mw: mw)
             var restoreOutcome: (restored: Bool, steps: [String], elapsedSec: Double)? = nil
@@ -1100,8 +1106,17 @@ final class GeminiAXDriver: @unchecked Sendable {
                 return AXDriverResult(ok: true, code: 0, message: "已后台点击备份上限提示继续", mountDir: mountCanonical, backupSkipped: true, convID: convID, convFound: true, inProgress: true, sidebarDesc: descNow, continued: false)
             }
         }
-        if !conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) ||
-           !conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical) {
+        var mountVerified = conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected, requireAutomated: false) &&
+            conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical)
+        if !mountVerified {
+            // 旧会话消息可能异步渲染，稍等再复核目录芯片与挂载路径
+            mountVerified = waitUntil(timeoutSec: 2.0, intervalMs: 150) {
+                guard let wRetry = getMainWindow(axApp) else { return false }
+                return conversationMatchesMountDir(wRetry, mountCanonical: mountCanonical, allConnected: allConnected, requireAutomated: false) &&
+                    conversationBodyHasMountPath(wRetry, mountCanonical: mountCanonical)
+            }
+        }
+        if !mountVerified {
             return AXDriverResult(ok: false, code: 13, error: "防串话护栏拦截：会话 \(convID) 正文未包含挂载路径 \(mountCanonical)", mountDir: mountCanonical, convID: convID, convFound: true)
         }
         if !isConversationIdleAndReady(wCheck) {
@@ -1472,6 +1487,19 @@ final class GeminiAXDriver: @unchecked Sendable {
         })
     }
 
+    /// Gemini 在会话选择多个文件夹时把芯片显示为「<主文件夹> +N」，这里同时匹配单文件夹与多文件夹标签。
+    private static func folderChipLabelMatches(_ label: String, expectedName: String) -> Bool {
+        let l = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let e = expectedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if l == e { return true }
+        let prefix = e + " +"
+        if l.hasPrefix(prefix) {
+            let rest = l.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            return !rest.isEmpty && rest.allSatisfy { $0.isNumber }
+        }
+        return false
+    }
+
     private func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
         axFind(mw, maxDepth: 15, pred: { el in
             guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
@@ -1485,7 +1513,9 @@ final class GeminiAXDriver: @unchecked Sendable {
         guard hasRemoveFolderButton(mw) else { return false }
         return axFind(mw, maxDepth: 15, pred: { el in
             guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
-            return axString(el, kAXDescriptionAttribute) == expectedName && axString(el, kAXHelpAttribute) == expectedName
+            let d = axString(el, kAXDescriptionAttribute)
+            let h = axString(el, kAXHelpAttribute)
+            return Self.folderChipLabelMatches(d, expectedName: expectedName) && Self.folderChipLabelMatches(h, expectedName: expectedName)
         }) != nil
     }
 
@@ -1494,7 +1524,8 @@ final class GeminiAXDriver: @unchecked Sendable {
             guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
             let d = axString(el, kAXDescriptionAttribute)
             let h = axString(el, kAXHelpAttribute)
-            return (d == expectedName && h == expectedName) || h == "移除此选择" || h == "Remove this selection"
+            let chipMatch = Self.folderChipLabelMatches(d, expectedName: expectedName) && Self.folderChipLabelMatches(h, expectedName: expectedName)
+            return chipMatch || h == "移除此选择" || h == "Remove this selection"
         }) != nil
     }
 
@@ -1628,18 +1659,20 @@ final class GeminiAXDriver: @unchecked Sendable {
         }
     }
 
-    private func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allConnected: [String]) -> Bool {
+    private func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allConnected: [String], requireAutomated: Bool = true) -> Bool {
         let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
         guard hasExactFolderChip(mw, expectedName: mountBase) else { return false }
         var texts: [String] = []
         collectNonSidebarTexts(mw, maxDepth: 20, out: &texts)
         let joined = texts.joined(separator: "\n")
 
-        let isAutomated = joined.contains(".gemini-task/") ||
-            joined.contains("项目工作目录是 ") ||
-            joined.contains("[gapp-pool]") ||
-            joined.contains("绝对路径 ")
-        guard isAutomated else { return false }
+        if requireAutomated {
+            let isAutomated = joined.contains(".gemini-task/") ||
+                joined.contains("项目工作目录是 ") ||
+                joined.contains("[gapp-pool]") ||
+                joined.contains("绝对路径 ")
+            guard isAutomated else { return false }
+        }
 
         let sameBaseOthers = allConnected.filter {
             $0 != mountCanonical && URL(fileURLWithPath: $0).lastPathComponent == mountBase
@@ -1823,6 +1856,13 @@ final class GeminiAXDriver: @unchecked Sendable {
         let allItems = listSidebarConversations(mw)
         var byId: [String: SidebarConvItem] = [:]
         for it in allItems { byId[it.id] = it }
+        let initialScroll = readSidebarScrollPos(mw)
+        var didScroll = false
+        defer {
+            if didScroll {
+                _ = restoreSidebarScrollPosition(axApp, scrollBefore: initialScroll, didScroll: true)
+            }
+        }
 
         var skippedBusy = 0
         var orderedCandidates: [(item: SidebarConvItem, registered: Bool)] = []
@@ -1830,7 +1870,17 @@ final class GeminiAXDriver: @unchecked Sendable {
 
         for cid in preferredConvIds {
             if excludedConvIds.contains(cid) { skippedBusy += 1; continue }
-            guard let it = byId[cid] else { continue }
+            var item = byId[cid]
+            if item == nil {
+                // 侧边栏虚拟化时旧会话可能不在当前可见区域，滚动查找池中登记的会话
+                let search = findSidebarConversationWithScroll(axApp, convId: cid)
+                if search.scrolled { didScroll = true }
+                if let found = search.item {
+                    byId[cid] = found
+                    item = found
+                }
+            }
+            guard let it = item else { continue }
             if isSidebarItemBusyOrNeedsAttention(it.desc) { skippedBusy += 1; continue }
             orderedCandidates.append((it, true))
             seen.insert(cid)
@@ -1848,10 +1898,16 @@ final class GeminiAXDriver: @unchecked Sendable {
         }
 
         for cand in orderedCandidates {
-            guard let wNow = getMainWindow(axApp),
-                  let btnNow = axFind(wNow, maxDepth: 16, pred: {
-                      axString($0, kAXRoleAttribute) == "AXButton" && axString($0, "AXIdentifier") == cand.item.id
-                  }) else { continue }
+            guard let wNow = getMainWindow(axApp) else { continue }
+            var btnNow = axFind(wNow, maxDepth: 16, pred: {
+                axString($0, kAXRoleAttribute) == "AXButton" && axString($0, "AXIdentifier") == cand.item.id
+            })
+            if btnNow == nil {
+                let search = findSidebarConversationWithScroll(axApp, convId: cand.item.id)
+                if search.scrolled { didScroll = true }
+                btnNow = search.item?.element
+            }
+            guard let btnNow else { continue }
             if isSidebarItemBusyOrNeedsAttention(axString(btnNow, kAXDescriptionAttribute)) {
                 skippedBusy += 1
                 continue
@@ -1883,7 +1939,7 @@ final class GeminiAXDriver: @unchecked Sendable {
             ok: false,
             convId: nil,
             skippedBusyCount: skippedBusy,
-            error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。请先在 Gemini Helper 的「Agent 派活」页预建会话。"
+            error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。"
         )
     }
 

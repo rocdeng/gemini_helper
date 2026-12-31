@@ -59,7 +59,7 @@ bash .gemini-task/host git status
 | 字段 | 值 |
 | :--- | :--- |
 | 名称 | `gemini-helper` |
-| 命令 | `/Users/dengpeng/.local/share/gemini-helper/gemini-helper-bridge` |
+| 命令 | `~/.local/share/gemini-helper/gemini-helper-bridge` |
 
 这是编译好的原生二进制，不是 Python 脚本。修改工具 schema 后需删除并重新注册连接器，新增的 `host_command_result` 才会出现在 Gemini 里。
 
@@ -134,7 +134,7 @@ xcrun swiftc -O -whole-module-optimization \
   -framework ServiceManagement -framework Security \
   app/Shared/PrivateStorage.swift app/Server/LocalHTTPServer.swift \
   app/Command/CommandRunner.swift app/Command/FileCommandChannel.swift app/Dock/GeminiAXDriver.swift \
-  app/Dock/DockOrchestrator.swift app/Dock/DockMCPService.swift app/LockedUse/*.swift \
+  app/Dock/DockOrchestrator.swift app/Dock/DockMCPService.swift app/Dock/AgentIntegration.swift app/LockedUse/*.swift \
   tests/run_tests.swift -o /tmp/gemini-helper-tests && /tmp/gemini-helper-tests
 
 bash app/build.sh

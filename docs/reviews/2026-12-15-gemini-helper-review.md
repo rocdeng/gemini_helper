@@ -1,6 +1,6 @@
 # gemini_helper 项目全面复核报告
 
-> 复核范围：`/Users/dengpeng/Documents/Coding/gemini_helper`（纯 Swift 版本 `v0.4.0` 全量源码、构建脚本、测试套件与文档）  
+> 复核范围：`gemini_helper` 仓库（纯 Swift 版本 `v0.4.0` 全量源码、构建脚本、测试套件与文档）  
 > 复核原则：只读分析，未修改任何项目代码或文件。
 
 ---
@@ -110,7 +110,7 @@
 - **问题机制**：
   - 高危命令黑名单仅校验 `programName`（`rm`/`sudo`/`dd` 等），而 `always_allow` 的授权键仅为 `(cwd, executable)`（不含参数）。一旦用户在某项目目录对 `python3`、`bash`、`sh`、`zsh`、`node`、`swift`、`osascript`、`env`、`find` 或 `git` 点了“此目录始终允许”，后续即可通过解释器执行任意删除或提权逻辑，完全绕过高危限制。
   - `CommandRunner` 的 `searchPaths` 缺少 `~/.local/bin`，但子进程执行环境 `PATH` 以及 `AgentIntegration` 却包含 `~/.local/bin`，导致部分用户自装 CLI 解析行为不一致。
-  - `roots` 在 `main.swift` 中仅硬编码单一默认目录 `~/Documents/Coding`（或读取 `UserDefaults("authorizedRoot")`），尽管 `CommandRunner` 已支持多根目录数组，UI 却无查看或编辑入口。
+  - `roots` 在 `main.swift` 中仅硬编码单一默认目录 `~/Projects`（或读取 `UserDefaults("authorizedRoot")`），尽管 `CommandRunner` 已支持多根目录数组，UI 却无查看或编辑入口。
 - **修复建议**：对常见脚本解释器/通用执行器（`sh`/`bash`/`zsh`/`python*`/`node`/`osascript`/`env`）与高危命令一样禁用“始终允许”，仅支持单次审批；统一 `searchPaths` 加入 `~/.local/bin`；在设置或命令页提供可管理的多目录白名单。
 
 #### P1-4. `GeminiAXDriver` 发送校验失效与自动授权匹配过宽

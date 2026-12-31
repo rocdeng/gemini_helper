@@ -107,6 +107,8 @@ final class LocalHTTPServer: @unchecked Sendable {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [NSLocalizedDescriptionKey: "创建 socket 失败 (errno=\(err))"])
         }
 
+        // 监听 socket 不能被 Helper 拉起的子进程继承，否则 Helper 退出后端口仍被占用
+        _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         var yes: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
@@ -179,6 +181,7 @@ final class LocalHTTPServer: @unchecked Sendable {
                 if !isRunning { break }
                 continue
             }
+            _ = fcntl(clientFD, F_SETFD, FD_CLOEXEC)
             var yes: Int32 = 1
             _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
             var rcvTimeout = timeval(tv_sec: 15, tv_usec: 0)

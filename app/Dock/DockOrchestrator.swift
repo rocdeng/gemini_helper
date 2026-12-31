@@ -960,7 +960,8 @@ final class DockOrchestrator: @unchecked Sendable {
         brief: String,
         timeoutMin: Double = defaultTimeoutMin,
         allowFolderMenu: Bool = false,
-        existingTaskID: String? = nil
+        existingTaskID: String? = nil,
+        forceNewConv: Bool = false
     ) -> DockDispatchOutcome {
         let started = Date()
         let trimmedDir = dir.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1002,10 +1003,12 @@ final class DockOrchestrator: @unchecked Sendable {
         // 派发前先对账，清理用户已删除的旧会话，避免把陈旧记录当成可用会话
         _ = lockedUse.ensureUnlockedIfNeeded()
         _ = reconcilePoolWithSidebar(openSidebar: true)
-        let ensured = ensureIdleSession(mountDir: mountDir)
-        guard ensured.ok else {
-            failExistingTaskIfNeeded(taskID: existingTaskID, code: ensured.code, message: ensured.error)
-            return makeErrorOutcome(code: ensured.code, taskID: existingTaskID ?? "", convID: "", dir: canonDir, mountDir: mountDir, resultPath: existingRecord?.resultPath ?? "", message: ensured.error, started: started)
+        if !forceNewConv {
+            let ensured = ensureIdleSession(mountDir: mountDir)
+            guard ensured.ok else {
+                failExistingTaskIfNeeded(taskID: existingTaskID, code: ensured.code, message: ensured.error)
+                return makeErrorOutcome(code: ensured.code, taskID: existingTaskID ?? "", convID: "", dir: canonDir, mountDir: mountDir, resultPath: existingRecord?.resultPath ?? "", message: ensured.error, started: started)
+            }
         }
 
         // 如果已有预创建任务（异步派发），复用其 taskID 和目录；否则新建。
@@ -1066,7 +1069,7 @@ final class DockOrchestrator: @unchecked Sendable {
         PrivateStorage.logMCP(component: "dock", message: "派发任务 task=\(taskID) dir=\(canonDir) mount=\(mountDir)", stateDir: logDir)
 
         // Try dispatch (with pool-busy wait & code == 14 new-conv retry)
-        var effectiveAllowMenu = allowFolderMenu
+        var effectiveAllowMenu = forceNewConv || allowFolderMenu
             || ProcessInfo.processInfo.environment["GEMINI_APP_RUN_ALLOW_FOLDER_MENU"] == "1"
         var dispatchRes = AXDriverResult(ok: false, code: 13, error: "未执行派发")
         let waitSlotDeadline = Date().addingTimeInterval(min(300.0, clampedTimeoutMin * 60.0 * 0.4))
@@ -1093,7 +1096,8 @@ final class DockOrchestrator: @unchecked Sendable {
                     preferredConvIds: preferred,
                     excludedConvIds: excluded,
                     allowFolderMenu: effectiveAllowMenu,
-                    skipPostWait: true
+                    skipPostWait: true,
+                    forceNewConv: forceNewConv
                 )
                 if res.ok, !res.convID.isEmpty {
                     _ = reserveConv(mountDir: mountDir, convID: res.convID, taskID: taskID)
@@ -1113,6 +1117,12 @@ final class DockOrchestrator: @unchecked Sendable {
             if Self.shouldRetryDispatchWithNewConv(code: dispatchRes.code, maybeSent: dispatchRes.maybeSent, attempt: attempt) {
                 // 仅在明确未发出(maybeSent == false)时才允许新建会话重派
                 PrivateStorage.logMCP(component: "dock", message: "WARN task=\(taskID) 发送失败(code=14)，尝试新建会话重派", stateDir: logDir)
+                effectiveAllowMenu = true
+                continue
+            }
+            if dispatchRes.code == 13 && !dispatchRes.poolAllBusy && !dispatchRes.maybeSent && attempt == 0 {
+                // 池中旧会话找不到/不匹配时，自动新建一个挂载目录的会话重派
+                PrivateStorage.logMCP(component: "dock", message: "WARN task=\(taskID) 未找到可复用会话(code=13)，尝试新建会话重派", stateDir: logDir)
                 effectiveAllowMenu = true
                 continue
             }

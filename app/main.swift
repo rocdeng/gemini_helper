@@ -1081,8 +1081,7 @@ struct RootView: View {
                         .frame(height: 24, alignment: .center)
                     }
                     .frame(height: 44, alignment: .center)
-
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     Picker("工作区", selection: $controller.activeTab) {
                         ForEach(AppWorkspaceTab.allCases) { tab in

@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 INSTALL="/Applications/Gemini Helper.app"
 APP_VERSION="0.4.0"
+MIN_MACOS="26.0"
+TARGET_ARCH="$(uname -m)"
 BUILD_NUMBER_FILE="$ROOT/build_number"
 CURRENT_BUILD=0
 if [[ -f "$BUILD_NUMBER_FILE" ]]; then
@@ -73,18 +75,21 @@ APP_SOURCES=(
 )
 
 xcrun swiftc -O -whole-module-optimization \
+  -target "${TARGET_ARCH}-apple-macos${MIN_MACOS}" \
   -framework ApplicationServices \
   -framework Cocoa \
   -framework SwiftUI \
   -framework ServiceManagement \
   -framework Security \
   -framework IOKit \
+  -framework LocalAuthentication \
   "${APP_SOURCES[@]}" \
   -o "$APP/Contents/MacOS/GeminiHelper"
 strip -x "$APP/Contents/MacOS/GeminiHelper"
 
 # 2. Compile pure-Swift native stdio-to-HTTP bridge binary
 xcrun swiftc -O -whole-module-optimization \
+  -target "${TARGET_ARCH}-apple-macos${MIN_MACOS}" \
   -framework Foundation \
   "$ROOT/Bridge/main.swift" \
   -o "$APP/Contents/MacOS/GeminiHelperBridge"
@@ -97,7 +102,7 @@ cp "$ROOT/LockedUse/PluginInfo.plist" "$PLUGIN_BUNDLE/Contents/Info.plist"
 FINGERPRINT_LC="$(printf '%s' "$FINGERPRINT" | tr 'A-F' 'a-f')"
 REQ_HEADER="$WORK/plugin_requirement.h"
 printf '#define HELPER_REQUIREMENT "identifier \\"com.geminihelper.local\\" and certificate root = H\\"%s\\""\n#define HELPER_ROOT_SHA1 "%s"\n' "$FINGERPRINT_LC" "$FINGERPRINT_LC" > "$REQ_HEADER"
-xcrun clang -bundle -fPIC -O2 -include "$REQ_HEADER" \
+xcrun clang -bundle -fPIC -O2 -target "${TARGET_ARCH}-apple-macos${MIN_MACOS}" -include "$REQ_HEADER" \
   -framework Security -framework CoreFoundation \
   "$ROOT/LockedUse/GeminiHelperAuthorizationPlugin.c" \
   -o "$PLUGIN_BUNDLE/Contents/MacOS/GeminiHelperAuthorizationPlugin"
@@ -115,6 +120,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
   <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
   <key>LSUIElement</key><true/>
+  <key>LSMinimumSystemVersion</key><string>${MIN_MACOS}</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAccessibilityUsageDescription</key><string>Gemini Helper 需要辅助功能权限来操作 Gemini.app 与锁屏界面，以完成后台派活、自动确认和锁屏自动解锁。</string>
   <key>NSScreenCaptureUsageDescription</key><string>Gemini Helper 需要屏幕录制权限来在锁屏时读取界面状态并完成自动解锁派活。</string>

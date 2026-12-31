@@ -628,8 +628,12 @@ final class CommandRunner: @unchecked Sendable {
             close(stdoutPipe[0]); close(stdoutPipe[1])
             throw CommandToolError.invalid("创建 stderr 管道失败")
         }
+        for pfd in stdoutPipe + stderrPipe {
+            _ = fcntl(pfd, F_SETFD, FD_CLOEXEC)
+        }
 
         let devNull = open("/dev/null", O_RDONLY)
+        if devNull >= 0 { _ = fcntl(devNull, F_SETFD, FD_CLOEXEC) }
 
         var fileActions: posix_spawn_file_actions_t? = nil
         posix_spawn_file_actions_init(&fileActions)
@@ -650,7 +654,7 @@ final class CommandRunner: @unchecked Sendable {
         var spawnAttrs: posix_spawnattr_t? = nil
         posix_spawnattr_init(&spawnAttrs)
         defer { posix_spawnattr_destroy(&spawnAttrs) }
-        posix_spawnattr_setflags(&spawnAttrs, Int16(POSIX_SPAWN_SETPGROUP))
+        posix_spawnattr_setflags(&spawnAttrs, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
         posix_spawnattr_setpgroup(&spawnAttrs, 0)
 
         var envDict = ProcessInfo.processInfo.environment

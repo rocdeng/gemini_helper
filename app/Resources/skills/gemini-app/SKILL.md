@@ -22,8 +22,12 @@ description: 把独立的、边界清晰的本机任务派给 Gemini 桌面版�
 ## 工具
 
 - `dispatch(dir, brief, wait, timeout_min)`
+  - 复用空闲会话派活；没有空闲会话时自动新建。
   - 短任务用默认 `wait=true` 直接拿结果。
   - 长任务用 `wait=false` 立即拿 `task_id`。
+- `dispatch_new(dir, brief, wait, timeout_min)`
+  - 当用户说“新开一个会话”“新开窗口”“新开一个对话”“开一个新会话”等时，调用本工具强制新建 Gemini 会话，并在新会话中派活（不复用已有会话）。
+  - 参数与 `dispatch` 相同。
 - `wait_for_task(task_id, timeout_sec)`
   - 异步派发后必须调用，直到返回最终结果。
   - 返回 `still_running=true` 时继续调用，不要结束任务。
